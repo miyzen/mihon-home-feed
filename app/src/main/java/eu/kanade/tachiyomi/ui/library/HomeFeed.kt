@@ -33,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -61,17 +62,20 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import mihon.domain.manga.model.toDomainManga
 import tachiyomi.core.common.preference.PreferenceStore
+import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.manga.interactor.NetworkToLocalManga
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.asMangaCover
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.presentation.core.components.material.Scaffold
+import tachiyomi.presentation.core.util.collectAsState
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -104,6 +108,13 @@ data class ComicDetail(
     val chapterNumber: Float,
     val uploadedAt: Long,
 )
+
+/** Pilih teks sesuai bahasa aplikasi: Indonesia atau Inggris. */
+@Composable
+fun homeText(id: String, en: String): String {
+    val language = LocalConfiguration.current.locales[0].language
+    return if (language == "in" || language == "id") id else en
+}
 
 private val NonAlphanumeric = Regex("[^\\p{L}\\p{N}]+")
 
@@ -198,6 +209,7 @@ class HomeFeedViewModel(
     private val sourceManager: SourceManager,
     private val networkToLocalManga: NetworkToLocalManga,
     private val sourcePreferences: SourcePreferences,
+    val libraryPreferences: LibraryPreferences,
     preferenceStore: PreferenceStore,
 ) : ViewModel() {
 
@@ -239,15 +251,35 @@ class HomeFeedViewModel(
     private val detailGate = Semaphore(4)
 
     init {
+        // Pantau daftar sumber: ekstensi yang baru dipasang langsung ikut tampil
         viewModelScope.launch(Dispatchers.IO) {
-            val enabledLanguages = sourcePreferences.enabledLanguages.get()
-            val disabled = sourcePreferences.disabledSources.get()
-            val all = sourceManager.getAll()
-                .filterIsInstance<CatalogueSource>()
-                .filter { it.lang in enabledLanguages && it.id.toString() !in disabled }
-                .sortedBy { it.name.lowercase() }
-            _state.update { it.copy(allSources = all, excluded = excludedPref.get()) }
-            reload()
+            var first = true
+            sourceManager.sources.collect { list ->
+                val disabled = sourcePreferences.disabledSources.get()
+                val all = list
+                    .filterIsInstance<CatalogueSource>()
+                    .filter { it.id.toString() !in disabled }
+                    .sortedBy { it.name.lowercase() }
+                val changed = all.map { it.id } != _state.value.allSources.map { it.id }
+                _state.update { it.copy(allSources = all, excluded = excludedPref.get()) }
+                if (first || changed) reload()
+                first = false
+            }
+        }
+    }
+
+    init {
+        // Pengaturan berubah di layar Pengaturan: muat ulang / susun ulang daftar
+        viewModelScope.launch {
+            libraryPreferences.homeListType.changes().drop(1).collect { reload() }
+        }
+        viewModelScope.launch {
+            libraryPreferences.homeItemsPerSource.changes().drop(1).collect { reload() }
+        }
+        viewModelScope.launch {
+            libraryPreferences.homeMergeDuplicates.changes().drop(1).collect {
+                _state.update { s -> s.regroup() }
+            }
         }
     }
 
@@ -300,8 +332,12 @@ class HomeFeedViewModel(
                 targets.map { src ->
                     async {
                         try {
-                            val result = src.getPopularManga(page)
-                            val mangas = result.mangas.map { networkToLocalManga(it.toDomainManga(src.id)) }
+                            val latest = libraryPreferences.homeListType.get() == "latest" && src.supportsLatest
+                            val limit = libraryPreferences.homeItemsPerSource.get()
+                            val result = if (latest) src.getLatestUpdates(page) else src.getPopularManga(page)
+                            val mangas = result.mangas
+                                .take(limit)
+                                .map { networkToLocalManga(it.toDomainManga(src.id)) }
                             _state.update { s ->
                                 val merged = (s.results[src.id].orEmpty() + mangas).distinctBy { it.id }
                                 s.copy(
@@ -374,11 +410,13 @@ class HomeFeedViewModel(
     private fun State.regroup(): State {
         val ordered = allSources.filter { it.id in results.keys }
         val maxLen = ordered.maxOfOrNull { results[it.id]?.size ?: 0 } ?: 0
+        val merge = libraryPreferences.homeMergeDuplicates.get()
         val map = LinkedHashMap<String, MutableList<Entry>>()
         for (i in 0 until maxLen) {
             for (src in ordered) {
                 val manga = results[src.id]?.getOrNull(i) ?: continue
-                map.getOrPut(normalizeTitle(manga.title)) { mutableListOf() }.add(Entry(src, manga))
+                val key = if (merge) normalizeTitle(manga.title) else "${src.id}-${manga.id}"
+                map.getOrPut(key) { mutableListOf() }.add(Entry(src, manga))
             }
         }
         val groups = map.map { (key, entries) ->
@@ -444,6 +482,14 @@ private val RankColor = Color(0xFFFFA000)
 fun HomeFeedContent() {
     val navigator = LocalNavigator.currentOrThrow
     val viewModel = metroViewModel<HomeFeedViewModel>()
+    val prefs = viewModel.libraryPreferences
+    val columns by prefs.homeColumns.collectAsState()
+    val showRank by prefs.homeShowRank.collectAsState()
+    val showChapter by prefs.homeShowChapter.collectAsState()
+    val showGenres by prefs.homeShowGenres.collectAsState()
+    val showFlag by prefs.homeShowFlag.collectAsState()
+    val showLang by prefs.homeShowLang.collectAsState()
+    val showDetails = showChapter || showGenres || showFlag
     val state by viewModel.state.collectAsStateWithLifecycle()
 
     var pickerOpen by remember { mutableStateOf(false) }
@@ -479,7 +525,7 @@ fun HomeFeedContent() {
         },
     ) { contentPadding ->
         LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
+            columns = GridCells.Fixed(columns.coerceIn(2, 4)),
             contentPadding = PaddingValues(
                 start = 8.dp,
                 end = 8.dp,
@@ -515,8 +561,8 @@ fun HomeFeedContent() {
             }
             itemsIndexed(shown, key = { _, v -> v.group.key }) { index, view ->
                 val group = view.group
-                LaunchedEffect(group.key, group.entries.size) {
-                    viewModel.ensureDetails(group.entries)
+                LaunchedEffect(group.key, group.entries.size, showDetails) {
+                    if (showDetails) viewModel.ensureDetails(group.entries)
                 }
                 Column(
                     modifier = Modifier
@@ -548,18 +594,20 @@ fun HomeFeedContent() {
                             )
                         }
                         // Bahasa terjemahan
-                        Text(
-                            text = view.langs.joinToString("/") { shortLang(it) },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White,
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(6.dp)
-                                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
+                        if (showLang) {
+                            Text(
+                                text = view.langs.joinToString("/") { shortLang(it) },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(6.dp)
+                                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
                         // Bendera asal komik
-                        view.region?.let { region ->
+                        view.region?.takeIf { showFlag }?.let { region ->
                             Text(
                                 text = region.flag,
                                 modifier = Modifier
@@ -574,13 +622,15 @@ fun HomeFeedContent() {
                         modifier = Modifier.padding(top = 6.dp),
                         verticalAlignment = Alignment.Top,
                     ) {
-                        Text(
-                            text = "${index + 1}",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = RankColor,
-                            modifier = Modifier.padding(end = 8.dp),
-                        )
+                        if (showRank) {
+                            Text(
+                                text = "${index + 1}",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = RankColor,
+                                modifier = Modifier.padding(end = 8.dp),
+                            )
+                        }
                         Column {
                             Text(
                                 text = group.title,
@@ -589,6 +639,7 @@ fun HomeFeedContent() {
                                 overflow = TextOverflow.Ellipsis,
                             )
                             val subtitle = when {
+                                !showChapter -> ""
                                 view.chapter != null -> view.chapter
                                 view.pending -> "Memuat..."
                                 else -> ""
@@ -602,7 +653,7 @@ fun HomeFeedContent() {
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            if (view.genres.isNotEmpty()) {
+                            if (showGenres && view.genres.isNotEmpty()) {
                                 Text(
                                     text = view.genres.take(3).joinToString(" · "),
                                     style = MaterialTheme.typography.labelSmall,
