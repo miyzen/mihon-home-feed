@@ -20,6 +20,8 @@ import eu.kanade.presentation.more.settings.Preference
 import eu.kanade.presentation.more.settings.widget.TriStateListDialog
 import eu.kanade.tachiyomi.data.library.LibraryUpdateWorker
 import eu.kanade.tachiyomi.ui.category.CategoryScreen
+import eu.kanade.tachiyomi.ui.library.homeLabel
+import eu.kanade.tachiyomi.ui.library.homeText
 import kotlinx.coroutines.launch
 import mihon.app.di.appGraph
 import tachiyomi.domain.category.model.Category
@@ -52,9 +54,75 @@ object SettingsLibraryScreen : SearchableSettings {
         val allCategories by getCategories.subscribe().collectAsState(initial = emptyList())
 
         return listOf(
+            getHomeGroup(libraryPreferences),
             getCategoriesGroup(LocalNavigator.currentOrThrow, allCategories, libraryPreferences),
             getGlobalUpdateGroup(allCategories, libraryPreferences),
             getBehaviorGroup(libraryPreferences),
+        )
+    }
+
+    @Composable
+    private fun getHomeGroup(libraryPreferences: LibraryPreferences): Preference.PreferenceGroup {
+        return Preference.PreferenceGroup(
+            title = homeLabel(),
+            preferenceItems = listOf(
+                Preference.PreferenceItem.ListPreference(
+                    preference = libraryPreferences.homeListType,
+                    entries = mapOf(
+                        "popular" to homeText("Populer", "Popular"),
+                        "latest" to homeText("Terbaru", "Latest"),
+                    ),
+                    title = homeText("Jenis daftar komik", "Comic list type"),
+                ),
+                Preference.PreferenceItem.SliderPreference(
+                    preference = libraryPreferences.homeColumns,
+                    title = homeText("Jumlah kolom", "Columns"),
+                    valueRange = 2..4,
+                ),
+                Preference.PreferenceItem.SliderPreference(
+                    preference = libraryPreferences.homeItemsPerSource,
+                    title = homeText("Komik per sumber (tiap halaman)", "Comics per source (per page)"),
+                    valueRange = 10..50 step 10,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = libraryPreferences.homeMergeDuplicates,
+                    title = homeText("Gabungkan komik yang sama", "Merge identical comics"),
+                    subtitle = homeText(
+                        "Komik yang sama dari beberapa sumber tampil satu kali",
+                        "Same comic from several sources is shown once",
+                    ),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = libraryPreferences.homeShowRank,
+                    title = homeText("Tampilkan nomor urut", "Show rank number"),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = libraryPreferences.homeShowChapter,
+                    title = homeText("Tampilkan chapter terbaru", "Show latest chapter"),
+                    subtitle = homeText(
+                        "Butuh satu permintaan data per komik",
+                        "Needs one network request per comic",
+                    ),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = libraryPreferences.homeShowGenres,
+                    title = homeText("Tampilkan genre", "Show genres"),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = libraryPreferences.homeShowFlag,
+                    title = homeText("Tampilkan bendera asal komik", "Show origin flag"),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = libraryPreferences.homeShowLang,
+                    title = homeText("Tampilkan bahasa terjemahan", "Show translation language"),
+                ),
+                Preference.PreferenceItem.InfoPreference(
+                    title = homeText(
+                        "Sumber yang tampil diatur lewat tombol Sumber di halaman Beranda.",
+                        "Choose visible sources with the Sources button on the Home page.",
+                    ),
+                ),
+            ),
         )
     }
 
