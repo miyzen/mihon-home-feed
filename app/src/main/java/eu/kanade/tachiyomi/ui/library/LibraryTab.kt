@@ -17,6 +17,7 @@ import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.ui.home.HomeScreen
 import eu.kanade.tachiyomi.ui.main.MainActivity
 
+// Ikon rumah (24x24). Terisi saat tab dipilih, garis saat tidak dipilih.
 private const val HOME_FILLED = "M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"
 private const val HOME_OUTLINED =
     "M12 5.69l5 4.5V18h-2v-6H9v6H7v-7.81l5-4.5M12 3L2 12h3v8h6v-6h2v6h6v-8h3L12 3z"
@@ -38,12 +39,17 @@ private fun homeIcon(pathData: String): ImageVector =
 private val HomeFilledIcon: ImageVector by lazy { homeIcon(HOME_FILLED) }
 private val HomeOutlinedIcon: ImageVector by lazy { homeIcon(HOME_OUTLINED) }
 
+/** Label halaman utama mengikuti bahasa aplikasi: Indonesia "Beranda", lainnya "Home". */
 @Composable
 fun homeLabel(): String {
     val language = LocalConfiguration.current.locales[0].language
     return if (language == "in" || language == "id") "Beranda" else "Home"
 }
 
+/**
+ * Tab pertama (halaman utama). Isinya diganti: bukan lagi pustaka favorit,
+ * tapi beranda yang menampilkan komik populer dari satu atau semua sumber.
+ */
 data object LibraryTab : Tab {
 
     override val options: TabOptions
@@ -58,7 +64,7 @@ data object LibraryTab : Tab {
         }
 
     override suspend fun onReselect(navigator: Navigator) {
-        
+        // tidak ada aksi
     }
 
     @Composable
@@ -69,12 +75,13 @@ data object LibraryTab : Tab {
 
         LaunchedEffect(Unit) {
             HomeScreen.showBottomNav(true)
+            // Splash screen menunggu flag ini
             (context as? MainActivity)?.ready = true
         }
     }
 
+    // Dipanggil dari HomeScreen (shortcut pencarian). Pencarian pustaka sudah tidak ada.
     @Suppress("UNUSED_PARAMETER")
     suspend fun search(query: String) {
-        
     }
 }
