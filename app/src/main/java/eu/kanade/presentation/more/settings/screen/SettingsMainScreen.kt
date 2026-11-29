@@ -44,6 +44,8 @@ import mihon.icons.materialsymbols.rounded.Search
 import mihon.icons.materialsymbols.rounded.Security
 import mihon.icons.materialsymbols.rounded.Storage
 import mihon.icons.materialsymbols.rounded.Sync
+import eu.kanade.tachiyomi.ui.library.homeLabel
+import eu.kanade.tachiyomi.ui.library.homeText
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.i18n.stringResource
@@ -146,8 +148,19 @@ object SettingsMainScreen : Screen() {
                         CompositionLocalProvider(LocalContentColor provides contentColor) {
                             TextPreferenceWidget(
                                 modifier = modifier,
-                                title = stringResource(item.titleRes),
-                                subtitle = item.formatSubtitle(),
+                                title = if (item.titleRes == MR.strings.pref_category_library) {
+                                    homeLabel()
+                                } else {
+                                    stringResource(item.titleRes)
+                                },
+                                subtitle = if (item.titleRes == MR.strings.pref_category_library) {
+                                    homeText(
+                                        "Tampilan beranda, kategori, pembaruan global",
+                                        "Home page, categories, global update",
+                                    )
+                                } else {
+                                    item.formatSubtitle()
+                                },
                                 icon = item.icon,
                                 onPreferenceClick = { navigator.navigate(item.screen, twoPane) },
                             )
