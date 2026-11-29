@@ -129,6 +129,26 @@ class LibraryPreferences(
 
     val defaultCategory: Preference<Int> = preferenceStore.getInt(DEFAULT_CATEGORY_PREF_KEY, -1)
 
+    // --- Pengaturan Beranda (halaman utama) ---
+    /** "popular" atau "latest" */
+    val homeListType: Preference<String> = preferenceStore.getString("home_feed_list_type", "popular")
+
+    val homeColumns: Preference<Int> = preferenceStore.getInt("home_feed_columns", 2)
+
+    val homeItemsPerSource: Preference<Int> = preferenceStore.getInt("home_feed_items_per_source", 20)
+
+    val homeMergeDuplicates: Preference<Boolean> = preferenceStore.getBoolean("home_feed_merge_duplicates", true)
+
+    val homeShowRank: Preference<Boolean> = preferenceStore.getBoolean("home_feed_show_rank", true)
+
+    val homeShowChapter: Preference<Boolean> = preferenceStore.getBoolean("home_feed_show_chapter", true)
+
+    val homeShowGenres: Preference<Boolean> = preferenceStore.getBoolean("home_feed_show_genres", true)
+
+    val homeShowFlag: Preference<Boolean> = preferenceStore.getBoolean("home_feed_show_flag", true)
+
+    val homeShowLang: Preference<Boolean> = preferenceStore.getBoolean("home_feed_show_lang", true)
+
     val lastUsedCategory: Preference<Int> = preferenceStore.getInt(Preference.appStateKey("last_used_category"), 0)
 
     val categoryTabs: Preference<Boolean> = preferenceStore.getBoolean("display_category_tabs", true)
