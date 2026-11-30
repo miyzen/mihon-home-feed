@@ -93,10 +93,6 @@ object SettingsLibraryScreen : SearchableSettings {
                     ),
                 ),
                 Preference.PreferenceItem.SwitchPreference(
-                    preference = libraryPreferences.homeShowRank,
-                    title = homeText("Tampilkan nomor urut", "Show rank number"),
-                ),
-                Preference.PreferenceItem.SwitchPreference(
                     preference = libraryPreferences.homeShowChapter,
                     title = homeText("Tampilkan chapter terbaru", "Show latest chapter"),
                     subtitle = homeText(
