@@ -133,6 +133,9 @@ class LibraryPreferences(
     /** "popular" atau "latest" */
     val homeListType: Preference<String> = preferenceStore.getString("home_feed_list_type", "popular")
 
+    /** Bahasa judul di Beranda: "id", "en", "ja", "zh", atau "ko" */
+    val homeTitleLanguage: Preference<String> = preferenceStore.getString("home_feed_title_language", "id")
+
     val homeColumns: Preference<Int> = preferenceStore.getInt("home_feed_columns", 2)
 
     val homeItemsPerSource: Preference<Int> = preferenceStore.getInt("home_feed_items_per_source", 20)
@@ -148,6 +151,24 @@ class LibraryPreferences(
     val homeShowFlag: Preference<Boolean> = preferenceStore.getBoolean("home_feed_show_flag", true)
 
     val homeShowLang: Preference<Boolean> = preferenceStore.getBoolean("home_feed_show_lang", true)
+
+    /** Coba ambil sampul ukuran penuh (lebih tajam, lebih boros data). */
+    val homeHdCovers: Preference<Boolean> = preferenceStore.getBoolean("home_feed_hd_covers", true)
+
+    /** Beri penanda di sampul komik yang sudah ada di pustaka. */
+    val homeMarkLibrary: Preference<Boolean> = preferenceStore.getBoolean("home_feed_mark_library", true)
+
+    /** Sembunyikan komik bergenre dewasa. */
+    val homeHideAdult: Preference<Boolean> = preferenceStore.getBoolean("home_feed_hide_adult", false)
+
+    /** Berapa menit data chapter dianggap masih segar sebelum diambil ulang. */
+    val homeChapterTtlMinutes: Preference<Int> = preferenceStore.getInt("home_feed_chapter_ttl_minutes", 180)
+
+    /** Penanda dari Pengaturan: ubah nilainya untuk memuat ulang Beranda. */
+    val homeRefreshTick: Preference<Long> = preferenceStore.getLong("home_feed_refresh_tick", 0L)
+
+    /** Penanda dari Pengaturan: ubah nilainya untuk menghapus cache info komik Beranda. */
+    val homeClearCacheTick: Preference<Long> = preferenceStore.getLong("home_feed_clear_cache_tick", 0L)
 
     val lastUsedCategory: Preference<Int> = preferenceStore.getInt(Preference.appStateKey("last_used_category"), 0)
 
