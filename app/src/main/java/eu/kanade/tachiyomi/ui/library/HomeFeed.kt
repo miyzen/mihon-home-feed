@@ -68,7 +68,8 @@ import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import dev.zacsweers.metrox.viewmodel.metroViewModel
 import eu.kanade.domain.manga.model.toSManga
 import eu.kanade.domain.source.service.SourcePreferences
-import eu.kanade.presentation.components.AppBar
+import eu.kanade.presentation.components.AppBarTitle
+import eu.kanade.presentation.components.SearchToolbar
 import eu.kanade.presentation.manga.components.MangaCover
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.model.Filter
@@ -512,6 +513,8 @@ class HomeFeedViewModel(
         val serverSources: Set<Long> = emptySet(),
         /** Genre yang ditawarkan oleh filter sumber-sumber terpasang. */
         val genreCatalog: Set<String> = emptySet(),
+        /** Kata kunci pencarian yang sedang berlaku (kosong = tampilkan daftar populer/terbaru). */
+        val query: String = "",
     ) {
         val selectedCount: Int get() = allSources.count { it.id.toString() !in excluded }
     }
@@ -596,6 +599,14 @@ class HomeFeedViewModel(
         reload()
     }
 
+    /** Cari di semua sumber yang dipilih. Kosong = kembali ke daftar biasa. */
+    fun setQuery(query: String) {
+        val q = query.trim()
+        if (q == _state.value.query) return
+        _state.update { it.copy(query = q) }
+        reload()
+    }
+
     fun setFilters(filters: HomeFilters) {
         val old = _state.value.filters
         _state.update { it.copy(filters = filters) }
@@ -638,6 +649,7 @@ class HomeFeedViewModel(
         }
         _state.update { it.copy(loading = true) }
         val filters = _state.value.filters
+        val query = _state.value.query
         val latest = libraryPreferences.homeListType.get() == "latest"
         val limit = libraryPreferences.homeItemsPerSource.get()
         job = viewModelScope.launch(Dispatchers.IO) {
@@ -647,6 +659,7 @@ class HomeFeedViewModel(
                         try {
                             val serverFilters = if (filters.needsDetails) SourceFilters.build(src, filters) else null
                             val result = when {
+                                query.isNotEmpty() -> src.getSearchManga(page, query, serverFilters ?: src.getFilterList())
                                 serverFilters != null -> src.getSearchManga(page, "", serverFilters)
                                 latest && src.supportsLatest -> src.getLatestUpdates(page)
                                 else -> src.getPopularManga(page)
@@ -979,6 +992,8 @@ fun HomeFeedContent() {
     val showLang by prefs.homeShowLang.collectAsState()
     val showDetails = showChapter || showGenres || showFlag
 
+    // null = kotak pencarian tertutup; tetap terbuka kalau tab dibuka lagi saat sedang mencari
+    var searchText by remember { mutableStateOf<String?>(state.query.ifEmpty { null }) }
     var pickerOpen by remember { mutableStateOf(false) }
     var filterOpen by remember { mutableStateOf(false) }
     var chosenGroup by remember { mutableStateOf<HomeFeedViewModel.Group?>(null) }
@@ -1001,8 +1016,15 @@ fun HomeFeedContent() {
 
     Scaffold(
         topBar = { scrollBehavior ->
-            AppBar(
-                title = homeLabel(),
+            SearchToolbar(
+                searchQuery = searchText,
+                onChangeSearchQuery = {
+                    searchText = it
+                    if (it == null) viewModel.setQuery("")
+                },
+                titleContent = { AppBarTitle(homeLabel()) },
+                placeholderText = homeText("Cari komik di semua sumber...", "Search comics in all sources..."),
+                onSearch = { viewModel.setQuery(it) },
                 actions = {
                     TextButton(onClick = { filterOpen = true }) {
                         Text(if (filters.activeCount > 0) "Filter (${filters.activeCount})" else "Filter")
@@ -1043,6 +1065,7 @@ fun HomeFeedContent() {
                     Text(
                         text = when {
                             state.selectedCount == 0 -> "Belum ada sumber dipilih. Ketuk \"Sumber\" di kanan atas."
+                            state.query.isNotEmpty() -> "Tidak ada hasil untuk \"${state.query}\"."
                             filters.activeCount > 0 -> "Tidak ada komik yang cocok dengan filter."
                             else -> "Tidak ada komik yang berhasil dimuat."
                         },
