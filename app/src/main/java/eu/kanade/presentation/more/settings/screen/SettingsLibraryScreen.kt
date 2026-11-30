@@ -54,42 +54,40 @@ object SettingsLibraryScreen : SearchableSettings {
         val allCategories by getCategories.subscribe().collectAsState(initial = emptyList())
 
         return listOf(
-            getHomeGroup(libraryPreferences),
-            getCategoriesGroup(LocalNavigator.currentOrThrow, allCategories, libraryPreferences),
+            getAppearanceGroup(libraryPreferences),
+            getFeedGroup(libraryPreferences),
             getGlobalUpdateGroup(allCategories, libraryPreferences),
             getBehaviorGroup(libraryPreferences),
         )
     }
 
     @Composable
-    private fun getHomeGroup(libraryPreferences: LibraryPreferences): Preference.PreferenceGroup {
+    private fun getAppearanceGroup(libraryPreferences: LibraryPreferences): Preference.PreferenceGroup {
         return Preference.PreferenceGroup(
-            title = homeLabel(),
+            title = homeText("Tampilan Beranda", "Home appearance"),
             preferenceItems = listOf(
                 Preference.PreferenceItem.ListPreference(
-                    preference = libraryPreferences.homeListType,
+                    preference = libraryPreferences.homeTitleLanguage,
                     entries = mapOf(
-                        "popular" to homeText("Populer", "Popular"),
-                        "latest" to homeText("Terbaru", "Latest"),
+                        "id" to homeText("Indonesia", "Indonesian"),
+                        "en" to homeText("Inggris", "English"),
+                        "ja" to homeText("Jepang", "Japanese"),
+                        "zh" to homeText("China", "Chinese"),
+                        "ko" to homeText("Korea", "Korean"),
                     ),
-                    title = homeText("Jenis daftar komik", "Comic list type"),
+                    title = homeText("Bahasa judul komik", "Comic title language"),
                 ),
                 Preference.PreferenceItem.SliderPreference(
                     preference = libraryPreferences.homeColumns,
                     title = homeText("Jumlah kolom", "Columns"),
                     valueRange = 2..4,
                 ),
-                Preference.PreferenceItem.SliderPreference(
-                    preference = libraryPreferences.homeItemsPerSource,
-                    title = homeText("Komik per sumber (tiap halaman)", "Comics per source (per page)"),
-                    valueRange = 10..50 step 10,
-                ),
                 Preference.PreferenceItem.SwitchPreference(
-                    preference = libraryPreferences.homeMergeDuplicates,
-                    title = homeText("Gabungkan komik yang sama", "Merge identical comics"),
+                    preference = libraryPreferences.homeHdCovers,
+                    title = homeText("Sampul HD", "HD covers"),
                     subtitle = homeText(
-                        "Komik yang sama dari beberapa sumber tampil satu kali",
-                        "Same comic from several sources is shown once",
+                        "Coba ambil sampul ukuran penuh. Lebih tajam tapi lebih boros data.",
+                        "Try to fetch full-size covers. Sharper but uses more data.",
                     ),
                 ),
                 Preference.PreferenceItem.SwitchPreference(
@@ -112,10 +110,12 @@ object SettingsLibraryScreen : SearchableSettings {
                     preference = libraryPreferences.homeShowLang,
                     title = homeText("Tampilkan bahasa terjemahan", "Show translation language"),
                 ),
-                Preference.PreferenceItem.InfoPreference(
-                    title = homeText(
-                        "Sumber yang tampil diatur lewat tombol Sumber di halaman Beranda.",
-                        "Choose visible sources with the Sources button on the Home page.",
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = libraryPreferences.homeMarkLibrary,
+                    title = homeText("Tandai komik di pustaka", "Mark comics in library"),
+                    subtitle = homeText(
+                        "Ikon penanda di sampul komik yang sudah kamu simpan",
+                        "A marker on the cover of comics you have saved",
                     ),
                 ),
             ),
@@ -123,49 +123,41 @@ object SettingsLibraryScreen : SearchableSettings {
     }
 
     @Composable
-    private fun getCategoriesGroup(
-        navigator: Navigator,
-        allCategories: List<Category>,
-        libraryPreferences: LibraryPreferences,
-    ): Preference.PreferenceGroup {
-        val context = LocalContext.current
-        val scope = rememberCoroutineScope()
-        val userCategoriesCount = allCategories.filterNot(Category::isSystemCategory).size
-
-        // For default category
-        val ids = listOf(libraryPreferences.defaultCategory.defaultValue()) +
-            allCategories.fastMap { it.id.toInt() }
-        val labels = listOf(stringResource(MR.strings.default_category_summary)) +
-            allCategories.fastMap { it.visualName }
-
+    private fun getFeedGroup(libraryPreferences: LibraryPreferences): Preference.PreferenceGroup {
         return Preference.PreferenceGroup(
-            title = stringResource(MR.strings.categories),
+            title = homeText("Daftar komik", "Comic list"),
             preferenceItems = listOf(
-                Preference.PreferenceItem.TextPreference(
-                    title = stringResource(MR.strings.action_edit_categories),
-                    subtitle = pluralStringResource(
-                        MR.plurals.num_categories,
-                        count = userCategoriesCount,
-                        userCategoriesCount,
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = libraryPreferences.homeMergeDuplicates,
+                    title = homeText("Gabungkan komik yang sama", "Merge identical comics"),
+                    subtitle = homeText(
+                        "Termasuk yang judulnya beda bahasa, dicocokkan lewat judul alternatif (mis. judul Korea)",
+                        "Also merges comics with titles in other languages, matched by alternative titles (e.g. Korean)",
                     ),
-                    onClick = { navigator.push(CategoryScreen()) },
-                ),
-                Preference.PreferenceItem.ListPreference(
-                    preference = libraryPreferences.defaultCategory,
-                    entries = ids.zip(labels).toMap(),
-                    title = stringResource(MR.strings.default_category),
                 ),
                 Preference.PreferenceItem.SwitchPreference(
-                    preference = libraryPreferences.categorizedDisplaySettings,
-                    title = stringResource(MR.strings.categorized_display_settings),
-                    onValueChanged = {
-                        if (!it) {
-                            scope.launch {
-                                context.appGraph.resetCategoryFlags.await()
-                            }
-                        }
-                        true
-                    },
+                    preference = libraryPreferences.homeHideAdult,
+                    title = homeText("Sembunyikan konten dewasa", "Hide adult content"),
+                    subtitle = homeText(
+                        "Berdasarkan genre (Dewasa, Ecchi, Hentai, dll). Komik yang genrenya belum termuat tetap tampil sementara.",
+                        "Based on genres (Mature, Ecchi, Hentai, etc). Comics whose genres have not loaded yet stay visible for now.",
+                    ),
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = libraryPreferences.homeChapterTtlMinutes,
+                    entries = mapOf(
+                        10 to homeText("10 menit", "10 minutes"),
+                        60 to homeText("1 jam", "1 hour"),
+                        180 to homeText("3 jam", "3 hours"),
+                        720 to homeText("12 jam", "12 hours"),
+                    ),
+                    title = homeText("Kesegaran data chapter", "Chapter data freshness"),
+                ),
+                Preference.PreferenceItem.InfoPreference(
+                    title = homeText(
+                        "Populer atau Terbaru dan pilihan sumber diatur lewat bilah atas halaman Beranda.",
+                        "Popular or Latest and the source selection are set from the top bar of the Home page.",
+                    ),
                 ),
             ),
         )
