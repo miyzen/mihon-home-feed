@@ -1,27 +1,38 @@
 package eu.kanade.tachiyomi.ui.library
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,11 +43,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -52,6 +71,8 @@ import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.manga.components.MangaCover
 import eu.kanade.tachiyomi.source.CatalogueSource
+import eu.kanade.tachiyomi.source.model.Filter
+import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.ui.manga.MangaScreen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +80,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -68,6 +90,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import mihon.domain.manga.model.toDomainManga
+import org.json.JSONArray
+import org.json.JSONObject
 import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.manga.interactor.NetworkToLocalManga
@@ -78,17 +102,32 @@ import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.util.collectAsState
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+
+// ---------------------------------------------------------------------------
+// Teks sesuai bahasa
+// ---------------------------------------------------------------------------
+
+/** Pilih teks sesuai bahasa aplikasi: Indonesia atau Inggris. */
+@Composable
+fun homeText(id: String, en: String): String {
+    val language = LocalConfiguration.current.locales[0].language
+    return if (language == "in" || language == "id") id else en
+}
 
 // ---------------------------------------------------------------------------
 // Model data
 // ---------------------------------------------------------------------------
 
-/** Asal komik. Bendera dipakai sebagai lencana di sampul. */
-enum class ComicRegion(val label: String, val flag: String) {
-    KOREA("Manhwa (Korea)", "\uD83C\uDDF0\uD83C\uDDF7"),
-    JAPAN("Manga (Jepang)", "\uD83C\uDDEF\uD83C\uDDF5"),
-    CHINA("Manhua (China)", "\uD83C\uDDE8\uD83C\uDDF3"),
-    INDONESIA("Komik Indonesia", "\uD83C\uDDEE\uD83C\uDDE9"),
+/** Asal komik. */
+enum class ComicRegion(val label: String) {
+    KOREA("Manhwa (Korea)"),
+    JAPAN("Manga (Jepang)"),
+    CHINA("Manhua (China)"),
+    INDONESIA("Komik Indonesia"),
 }
 
 data class HomeFilters(
@@ -100,23 +139,25 @@ data class HomeFilters(
     val activeCount: Int get() = (if (region != null) 1 else 0) + (if (lang != null) 1 else 0) + genres.size
 }
 
-/** Info tambahan satu komik di satu sumber, diambil saat komik terlihat di layar. */
+/** Info tambahan satu komik di satu sumber. Disimpan di cache supaya cepat saat dibuka lagi. */
 data class ComicDetail(
     val genres: List<String>,
     val region: ComicRegion?,
     val chapterLabel: String?,
     val chapterNumber: Float,
     val uploadedAt: Long,
+    val fetchedAt: Long,
+    /** 0 = chapter belum pernah diambil */
+    val chapterAt: Long,
 )
 
-/** Pilih teks sesuai bahasa aplikasi: Indonesia atau Inggris. */
-@Composable
-fun homeText(id: String, en: String): String {
-    val language = LocalConfiguration.current.locales[0].language
-    return if (language == "in" || language == "id") id else en
-}
+private const val CHAPTER_TTL = 3L * 60 * 60 * 1000 // chapter dianggap basi setelah 3 jam
+private const val MAX_CACHE = 1500
+private const val DETAIL_CONCURRENCY = 8
 
 private val NonAlphanumeric = Regex("[^\\p{L}\\p{N}]+")
+private val Dashes = Regex("[-_]+")
+private val Spaces = Regex("\\s+")
 
 private fun normalizeTitle(title: String): String {
     val key = title.lowercase().replace(NonAlphanumeric, "")
@@ -125,7 +166,7 @@ private fun normalizeTitle(title: String): String {
 
 // Tag jenis komik: dipakai untuk menentukan asal, bukan ditampilkan sebagai genre
 private val TypeTags = setOf(
-    "manhwa", "manhua", "manga", "webtoon", "donghua", "komik", "comic",
+    "manhwa", "manhua", "manga", "webtoon", "donghua", "komik", "comic", "comics",
     "korea", "korean", "china", "chinese", "tiongkok", "japan", "japanese", "jepang",
     "komik indonesia", "komik lokal", "lokal", "local", "komik indo",
 )
@@ -142,32 +183,87 @@ private fun detectRegion(tags: List<String>): ComicRegion? {
     }
 }
 
+private fun cleanGenres(tags: List<String>): List<String> = tags
+    .filterNot { it.trim().lowercase() in TypeTags }
+    .map(::canonicalGenre)
+    .filter { it.isNotBlank() }
+    .distinct()
+
 // Samakan nama genre antar sumber (Inggris/Indonesia) jadi satu nama
-private val GenreAliases = mapOf(
-    "action" to "Aksi", "aksi" to "Aksi",
-    "adventure" to "Petualangan", "petualangan" to "Petualangan",
-    "comedy" to "Komedi", "komedi" to "Komedi",
-    "drama" to "Drama",
-    "fantasy" to "Fantasi", "fantasi" to "Fantasi",
-    "horror" to "Horor", "horor" to "Horor",
-    "romance" to "Romantis", "romantis" to "Romantis", "romansa" to "Romantis",
-    "slice of life" to "Slice of Life", "kehidupan sehari-hari" to "Slice of Life",
-    "sci-fi" to "Fiksi Ilmiah", "scifi" to "Fiksi Ilmiah",
-    "science fiction" to "Fiksi Ilmiah", "fiksi ilmiah" to "Fiksi Ilmiah",
-    "mystery" to "Misteri", "misteri" to "Misteri",
-    "psychological" to "Psikologis", "psikologis" to "Psikologis",
-    "martial arts" to "Seni Bela Diri", "seni bela diri" to "Seni Bela Diri",
-    "school life" to "Kehidupan Sekolah", "kehidupan sekolah" to "Kehidupan Sekolah",
-    "sports" to "Olahraga", "olahraga" to "Olahraga",
-    "historical" to "Sejarah", "sejarah" to "Sejarah",
-    "tragedy" to "Tragedi", "tragedi" to "Tragedi",
-    "supernatural" to "Supernatural",
-    "thriller" to "Thriller",
-    "isekai" to "Isekai",
-)
+private val GenreAliases: Map<String, String> = buildMap {
+    fun alias(canonical: String, vararg names: String) {
+        put(canonical.lowercase(), canonical)
+        names.forEach { put(it, canonical) }
+    }
+    alias("Aksi", "action")
+    alias("Petualangan", "adventure")
+    alias("Komedi", "comedy", "humor")
+    alias("Drama")
+    alias("Fantasi", "fantasy")
+    alias("Horor", "horror")
+    alias("Romantis", "romance", "romansa")
+    alias("Slice of Life", "kehidupan sehari hari", "slice life")
+    alias("Fiksi Ilmiah", "sci fi", "scifi", "science fiction")
+    alias("Misteri", "mystery")
+    alias("Psikologis", "psychological")
+    alias("Seni Bela Diri", "martial arts", "bela diri")
+    alias("Kehidupan Sekolah", "school life", "school", "sekolah")
+    alias("Olahraga", "sports", "sport")
+    alias("Sejarah", "historical", "history")
+    alias("Tragedi", "tragedy")
+    alias("Supernatural")
+    alias("Thriller")
+    alias("Isekai")
+    alias("Harem")
+    alias("Ecchi")
+    alias("Gender Bender")
+    alias("Josei")
+    alias("Seinen")
+    alias("Shounen", "shonen")
+    alias("Shoujo", "shojo")
+    alias("Mecha")
+    alias("Musik", "music")
+    alias("Militer", "military")
+    alias("Kriminal", "crime")
+    alias("Dewasa", "mature", "adult")
+    alias("Game", "games")
+    alias("Memasak", "cooking", "kuliner")
+    alias("Reinkarnasi", "reincarnation")
+    alias("Medis", "medical")
+    alias("Sihir", "magic")
+    alias("Survival")
+    alias("Superhero", "super hero", "pahlawan super")
+    alias("Parodi", "parody")
+    alias("Boys Love", "boys' love", "boys love", "bl", "yaoi", "shounen ai")
+    alias("Girls Love", "girls' love", "girls love", "gl", "yuri", "shoujo ai")
+    alias("Full Color", "full colour", "berwarna")
+    alias("Villainess", "tokoh antagonis wanita")
+    alias("Balas Dendam", "revenge")
+    alias("Regresi", "regression")
+    alias("Perjalanan Waktu", "time travel")
+    alias("Dunia Lain", "another world", "otherworld")
+    alias("Monster", "monsters")
+    alias("Iblis", "demons", "demon")
+    alias("Vampir", "vampires", "vampire")
+    alias("Zombi", "zombies", "zombie")
+    alias("Pasca Apokaliptik", "post apocalyptic", "apocalypse")
+    alias("Dunia Virtual", "virtual reality", "vr")
+    alias("Sistem", "system")
+    alias("Kantoran", "office workers", "office")
+    alias("Keluarga", "family")
+    alias("Persahabatan", "friendship")
+    alias("Kerajaan", "royal", "royalty")
+    alias("Dungeon", "dungeons")
+    alias("Pembunuh Bayaran", "assassin", "assassins")
+    alias("Detektif", "detective")
+    alias("Hewan", "animals", "animal")
+}
+
+// Daftar dasar supaya daftar genre di filter tidak pernah sedikit
+private val BaseGenres: List<String> = GenreAliases.values.toSet().toList()
 
 private fun canonicalGenre(raw: String): String {
-    val key = raw.trim().lowercase()
+    val key = raw.trim().lowercase().replace(Dashes, " ").replace(Spaces, " ")
     return GenreAliases[key]
         ?: key.split(' ').joinToString(" ") { word -> word.replaceFirstChar { it.uppercase() } }
 }
@@ -197,6 +293,182 @@ private fun languageName(code: String): String {
 }
 
 private fun shortLang(code: String): String = code.substringBefore('-').uppercase()
+
+// ---------------------------------------------------------------------------
+// Cache info komik (disimpan di preferensi, supaya filter cepat di pembukaan berikutnya)
+// ---------------------------------------------------------------------------
+
+private fun encodeCache(map: Map<Long, ComicDetail>): String {
+    val root = JSONObject()
+    map.entries.sortedByDescending { it.value.fetchedAt }.take(MAX_CACHE).forEach { (id, d) ->
+        root.put(
+            id.toString(),
+            JSONArray().apply {
+                put(d.genres.joinToString("\u001f"))
+                put(d.region?.ordinal ?: -1)
+                put(d.chapterLabel ?: "")
+                put(d.chapterNumber.toDouble())
+                put(d.uploadedAt)
+                put(d.fetchedAt)
+                put(d.chapterAt)
+            },
+        )
+    }
+    return root.toString()
+}
+
+private fun decodeCache(json: String): Map<Long, ComicDetail> {
+    if (json.isBlank()) return emptyMap()
+    return try {
+        val root = JSONObject(json)
+        val out = HashMap<Long, ComicDetail>()
+        root.keys().forEach { key ->
+            val a = root.getJSONArray(key)
+            out[key.toLong()] = ComicDetail(
+                genres = a.getString(0).split('\u001f').filter { it.isNotEmpty() },
+                region = ComicRegion.entries.getOrNull(a.getInt(1)),
+                chapterLabel = a.getString(2).ifEmpty { null },
+                chapterNumber = a.getDouble(3).toFloat(),
+                uploadedAt = a.getLong(4),
+                fetchedAt = a.getLong(5),
+                chapterAt = a.getLong(6),
+            )
+        }
+        out
+    } catch (e: Exception) {
+        emptyMap()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filter dari sumber (genre/tipe langsung dari server sumber, jauh lebih cepat)
+// ---------------------------------------------------------------------------
+
+private object SourceFilters {
+
+    private fun isGenreName(name: String): Boolean {
+        val n = name.lowercase()
+        val genreLike = n.contains("genre") || n.contains("kategori") || n.contains("category") || n.contains("tag")
+        val excluding = n.contains("exclude") || n.contains("kecuali") || n.contains("hapus")
+        return genreLike && !excluding
+    }
+
+    private fun isTypeName(name: String): Boolean {
+        val n = name.lowercase()
+        return n.contains("type") || n.contains("tipe") || n.contains("jenis") ||
+            n.contains("format") || n.contains("negara") || n.contains("country") || n.contains("origin")
+    }
+
+    private fun isPlaceholder(name: String): Boolean {
+        val n = name.trim().lowercase()
+        return n.isEmpty() || n == "all" || n == "semua" || n == "any" || n == "default" || n == "-"
+    }
+
+    private fun regionKeywords(region: ComicRegion): List<String> = when (region) {
+        ComicRegion.KOREA -> listOf("manhwa", "korea")
+        ComicRegion.CHINA -> listOf("manhua", "china", "donghua")
+        ComicRegion.JAPAN -> listOf("manga", "japan", "jepang")
+        ComicRegion.INDONESIA -> listOf("komik indonesia", "lokal", "local", "indonesia")
+    }
+
+    /** Semua nama genre (sudah diseragamkan) yang ditawarkan filter sumber. */
+    fun genreNames(src: CatalogueSource): Set<String> {
+        val names = mutableSetOf<String>()
+        for (filter in src.getFilterList()) {
+            if (filter is Filter.Group<*> && isGenreName(filter.name)) {
+                filter.state.forEach { item ->
+                    when (item) {
+                        is Filter.CheckBox -> if (!isPlaceholder(item.name)) names += canonicalGenre(item.name)
+                        is Filter.TriState -> if (!isPlaceholder(item.name)) names += canonicalGenre(item.name)
+                        else -> {}
+                    }
+                }
+            } else if (filter is Filter.Select<*> && isGenreName(filter.name)) {
+                filter.values.forEach { v ->
+                    val name = v.toString()
+                    if (!isPlaceholder(name)) names += canonicalGenre(name)
+                }
+            }
+        }
+        return names
+    }
+
+    private fun applyGenres(list: FilterList, wanted: Set<String>): Boolean {
+        val found = mutableSetOf<String>()
+        for (filter in list) {
+            if (filter is Filter.Group<*> && isGenreName(filter.name)) {
+                filter.state.forEach { item ->
+                    when (item) {
+                        is Filter.CheckBox -> {
+                            val c = canonicalGenre(item.name)
+                            if (c in wanted) {
+                                item.state = true
+                                found += c
+                            }
+                        }
+                        is Filter.TriState -> {
+                            val c = canonicalGenre(item.name)
+                            if (c in wanted) {
+                                item.state = Filter.TriState.STATE_INCLUDE
+                                found += c
+                            }
+                        }
+                        else -> {}
+                    }
+                }
+            } else if (filter is Filter.Select<*> && isGenreName(filter.name) && wanted.size == 1) {
+                val idx = filter.values.indexOfFirst { canonicalGenre(it.toString()) in wanted }
+                if (idx >= 0) {
+                    filter.state = idx
+                    found += wanted
+                }
+            }
+        }
+        return found.containsAll(wanted)
+    }
+
+    private fun applyRegion(list: FilterList, region: ComicRegion): Boolean {
+        val keys = regionKeywords(region)
+        fun matches(name: String) = keys.any { name.lowercase().contains(it) }
+        for (filter in list) {
+            if (filter is Filter.Group<*> && isTypeName(filter.name)) {
+                var done = false
+                filter.state.forEach { item ->
+                    when (item) {
+                        is Filter.CheckBox -> if (matches(item.name)) {
+                            item.state = true
+                            done = true
+                        }
+                        is Filter.TriState -> if (matches(item.name)) {
+                            item.state = Filter.TriState.STATE_INCLUDE
+                            done = true
+                        }
+                        else -> {}
+                    }
+                }
+                if (done) return true
+            } else if (filter is Filter.Select<*> && isTypeName(filter.name)) {
+                val idx = filter.values.indexOfFirst { matches(it.toString()) }
+                if (idx >= 0) {
+                    filter.state = idx
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /** Filter lengkap untuk pencarian di sumber, atau null kalau sumber tidak bisa memenuhi semuanya. */
+    fun build(src: CatalogueSource, f: HomeFilters): FilterList? = try {
+        val list = src.getFilterList()
+        var ok = true
+        if (f.genres.isNotEmpty()) ok = ok && applyGenres(list, f.genres)
+        if (ok && f.region != null) ok = applyRegion(list, f.region)
+        if (ok) list else null
+    } catch (e: Exception) {
+        null
+    }
+}
 
 // ---------------------------------------------------------------------------
 // ViewModel
@@ -236,23 +508,36 @@ class HomeFeedViewModel(
         val details: Map<Long, ComicDetail> = emptyMap(),
         val detailFailed: Set<Long> = emptySet(),
         val filters: HomeFilters = HomeFilters(),
+        /** Sumber yang hasilnya sudah disaring langsung oleh server sumber. */
+        val serverSources: Set<Long> = emptySet(),
+        /** Genre yang ditawarkan oleh filter sumber-sumber terpasang. */
+        val genreCatalog: Set<String> = emptySet(),
     ) {
         val selectedCount: Int get() = allSources.count { it.id.toString() !in excluded }
     }
 
     // Menyimpan sumber yang TIDAK dicentang, jadi sumber baru otomatis ikut tampil
     private val excludedPref = preferenceStore.getStringSet("home_feed_excluded_sources", emptySet())
+    private val cachePref = preferenceStore.getString("home_feed_detail_cache", "")
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
     private var job: Job? = null
-    private val requested = ConcurrentHashMap.newKeySet<Long>()
-    private val detailGate = Semaphore(4)
+    private var flushJob: Job? = null
+    private var saveJob: Job? = null
+
+    private val detailMap = ConcurrentHashMap<Long, ComicDetail>()
+    private val inFlight = ConcurrentHashMap.newKeySet<Long>()
+    private val chapterWanted = ConcurrentHashMap.newKeySet<Long>()
+    private val detailGate = Semaphore(DETAIL_CONCURRENCY)
 
     init {
         // Pantau daftar sumber: ekstensi yang baru dipasang langsung ikut tampil
         viewModelScope.launch(Dispatchers.IO) {
+            detailMap.putAll(decodeCache(cachePref.get()))
+            _state.update { it.copy(details = detailMap.toMap()) }
+
             var first = true
             sourceManager.sources.collect { list ->
                 val disabled = sourcePreferences.disabledSources.get()
@@ -262,13 +547,13 @@ class HomeFeedViewModel(
                     .sortedBy { it.name.lowercase() }
                 val changed = all.map { it.id } != _state.value.allSources.map { it.id }
                 _state.update { it.copy(allSources = all, excluded = excludedPref.get()) }
-                if (first || changed) reload()
+                if (first || changed) {
+                    reload()
+                    loadGenreCatalog(all)
+                }
                 first = false
             }
         }
-    }
-
-    init {
         // Pengaturan berubah di layar Pengaturan: muat ulang / susun ulang daftar
         viewModelScope.launch {
             libraryPreferences.homeListType.changes().drop(1).collect { reload() }
@@ -283,6 +568,28 @@ class HomeFeedViewModel(
         }
     }
 
+    override fun onCleared() {
+        super.onCleared()
+        cachePref.set(encodeCache(detailMap.toMap()))
+    }
+
+    private fun loadGenreCatalog(sources: List<CatalogueSource>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val names = sources.map { src ->
+                async {
+                    try {
+                        SourceFilters.genreNames(src)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        emptySet()
+                    }
+                }
+            }.awaitAll().flatten().toSet()
+            _state.update { it.copy(genreCatalog = names) }
+        }
+    }
+
     fun setExcluded(excluded: Set<String>) {
         excludedPref.set(excluded)
         _state.update { it.copy(excluded = excluded) }
@@ -290,13 +597,15 @@ class HomeFeedViewModel(
     }
 
     fun setFilters(filters: HomeFilters) {
+        val old = _state.value.filters
         _state.update { it.copy(filters = filters) }
+        // Genre dan asal disaring oleh server sumber, jadi daftar perlu dimuat ulang
+        if (old.region != filters.region || old.genres != filters.genres) reload()
     }
 
     fun reload() {
         job?.cancel()
         val s = _state.value
-        requested.removeAll(s.detailFailed)
         val targets = s.allSources.filter { it.id.toString() !in s.excluded }
         _state.update {
             it.copy(
@@ -306,6 +615,7 @@ class HomeFeedViewModel(
                 page = 1,
                 groups = emptyList(),
                 detailFailed = emptySet(),
+                serverSources = emptySet(),
             )
         }
         fetch(targets, 1)
@@ -327,22 +637,34 @@ class HomeFeedViewModel(
             return
         }
         _state.update { it.copy(loading = true) }
+        val filters = _state.value.filters
+        val latest = libraryPreferences.homeListType.get() == "latest"
+        val limit = libraryPreferences.homeItemsPerSource.get()
         job = viewModelScope.launch(Dispatchers.IO) {
             coroutineScope {
                 targets.map { src ->
                     async {
                         try {
-                            val latest = libraryPreferences.homeListType.get() == "latest" && src.supportsLatest
-                            val limit = libraryPreferences.homeItemsPerSource.get()
-                            val result = if (latest) src.getLatestUpdates(page) else src.getPopularManga(page)
-                            val mangas = result.mangas
-                                .take(limit)
-                                .map { networkToLocalManga(it.toDomainManga(src.id)) }
+                            val serverFilters = if (filters.needsDetails) SourceFilters.build(src, filters) else null
+                            val result = when {
+                                serverFilters != null -> src.getSearchManga(page, "", serverFilters)
+                                latest && src.supportsLatest -> src.getLatestUpdates(page)
+                                else -> src.getPopularManga(page)
+                            }
+                            // Satu transaksi database untuk semua komik sumber ini
+                            val mangas = networkToLocalManga(
+                                result.mangas.take(limit).map { it.toDomainManga(src.id) },
+                            )
                             _state.update { s ->
                                 val merged = (s.results[src.id].orEmpty() + mangas).distinctBy { it.id }
                                 s.copy(
                                     results = s.results + (src.id to merged),
                                     hasNext = if (result.hasNextPage) s.hasNext + src.id else s.hasNext - src.id,
+                                    serverSources = if (serverFilters != null) {
+                                        s.serverSources + src.id
+                                    } else {
+                                        s.serverSources - src.id
+                                    },
                                 ).regroup()
                             }
                         } catch (e: CancellationException) {
@@ -358,23 +680,59 @@ class HomeFeedViewModel(
     }
 
     /**
-     * Ambil genre, asal, dan chapter terbaru. Dipanggil saat komik terlihat di layar
-     * (atau untuk semua komik kalau filter asal/genre aktif). Maksimal 4 permintaan sekaligus.
+     * Ambil genre/asal (dan chapter terbaru kalau [withChapters]). Hasil disimpan di cache,
+     * diambil paralel (maksimal 8 sekaligus), dan diterbitkan ke layar secara berkelompok.
      */
-    fun ensureDetails(entries: List<Entry>) {
+    fun ensureDetails(entries: List<Entry>, withChapters: Boolean) {
+        val now = System.currentTimeMillis()
         entries.forEach { entry ->
             val id = entry.manga.id
-            if (id in _state.value.details || !requested.add(id)) return@forEach
-            viewModelScope.launch(Dispatchers.IO) {
+            if (withChapters) chapterWanted.add(id)
+
+            var detail = detailMap[id]
+            if (detail == null) {
+                // Komik yang pernah dibuka sudah punya genre di database: pakai tanpa internet
+                val dbTags = entry.manga.genre.orEmpty()
+                if (dbTags.isNotEmpty()) {
+                    detail = ComicDetail(cleanGenres(dbTags), detectRegion(dbTags), null, -1f, 0L, now, 0L)
+                    detailMap[id] = detail
+                    scheduleFlush()
+                }
+            }
+            val needMeta = detail == null
+            if (needMeta || (withChapters && chapterStale(detail, now))) launchFetch(entry)
+        }
+    }
+
+    private fun chapterStale(detail: ComicDetail?, now: Long): Boolean =
+        detail == null || detail.chapterAt == 0L || now - detail.chapterAt > CHAPTER_TTL
+
+    private fun launchFetch(entry: Entry) {
+        val id = entry.manga.id
+        if (id in _state.value.detailFailed) return
+        if (!inFlight.add(id)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
                 detailGate.withPermit {
-                    try {
-                        val update = entry.source.getMangaUpdate(
-                            manga = entry.manga.toSManga(),
-                            chapters = emptyList(),
-                            fetchDetails = true,
-                            fetchChapters = true,
-                        )
+                    val old = detailMap[id]
+                    val now = System.currentTimeMillis()
+                    val needMeta = old == null
+                    val needChapters = id in chapterWanted && chapterStale(old, now)
+                    if (!needMeta && !needChapters) return@withPermit
+
+                    val update = entry.source.getMangaUpdate(
+                        manga = entry.manga.toSManga(),
+                        chapters = emptyList(),
+                        fetchDetails = needMeta,
+                        fetchChapters = needChapters,
+                    )
+
+                    var detail = old ?: ComicDetail(emptyList(), null, null, -1f, 0L, now, 0L)
+                    if (needMeta) {
                         val tags = update.manga.getGenres().orEmpty()
+                        detail = detail.copy(genres = cleanGenres(tags), region = detectRegion(tags), fetchedAt = now)
+                    }
+                    if (needChapters) {
                         val chapters = update.chapters
                         val numbered = chapters.filter { it.chapter_number >= 0f }
                         val best = numbered.maxByOrNull { it.chapter_number } ?: chapters.firstOrNull()
@@ -385,24 +743,47 @@ class HomeFeedViewModel(
                                 it.name.take(24)
                             }
                         }
-                        val detail = ComicDetail(
-                            genres = tags
-                                .filterNot { it.trim().lowercase() in TypeTags }
-                                .map(::canonicalGenre)
-                                .distinct(),
-                            region = detectRegion(tags),
+                        detail = detail.copy(
                             chapterLabel = label,
                             chapterNumber = best?.chapter_number ?: -1f,
                             uploadedAt = best?.date_upload ?: 0L,
+                            chapterAt = now,
                         )
-                        _state.update { it.copy(details = it.details + (id to detail)) }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        _state.update { it.copy(detailFailed = it.detailFailed + id) }
                     }
+                    detailMap[id] = detail
+                    scheduleFlush()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(detailFailed = it.detailFailed + id) }
+            } finally {
+                inFlight.remove(id)
+                // Kalau chapter diminta saat ambil data pertama masih berjalan, ulangi sekali
+                if (id in chapterWanted && id !in _state.value.detailFailed &&
+                    chapterStale(detailMap[id], System.currentTimeMillis())
+                ) {
+                    launchFetch(entry)
                 }
             }
+        }
+    }
+
+    /** Terbitkan hasil ke layar tiap 300 ms, bukan satu per satu, supaya daftar tidak patah-patah. */
+    private fun scheduleFlush() {
+        if (flushJob?.isActive == true) return
+        flushJob = viewModelScope.launch(Dispatchers.Default) {
+            delay(300)
+            _state.update { it.copy(details = detailMap.toMap()) }
+            scheduleSave()
+        }
+    }
+
+    private fun scheduleSave() {
+        if (saveJob?.isActive == true) return
+        saveJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(4_000)
+            cachePref.set(encodeCache(detailMap.toMap()))
         }
     }
 
@@ -439,6 +820,8 @@ private data class GroupView(
     val chapter: String?,
     val loaded: Boolean,
     val pending: Boolean,
+    val chapterPending: Boolean,
+    val serverOk: Boolean,
     val langs: List<String>,
 )
 
@@ -451,20 +834,24 @@ private fun HomeFeedViewModel.State.views(): List<GroupView> = groups.map { grou
         val ago = timeAgo(b.uploadedAt)
         if (ago != null) "${b.chapterLabel} · $ago" else b.chapterLabel
     }
+    val anyAlive = group.entries.any { it.manga.id !in detailFailed }
     GroupView(
         group = group,
         region = infos.firstNotNullOfOrNull { it.region },
         genres = infos.flatMap { it.genres }.distinct(),
         chapter = chapter,
         loaded = infos.isNotEmpty(),
-        pending = infos.isEmpty() && group.entries.any { it.manga.id !in detailFailed },
+        pending = infos.isEmpty() && anyAlive,
+        chapterPending = infos.none { it.chapterAt > 0L } && anyAlive,
+        serverOk = group.entries.any { it.source.id in serverSources },
         langs = group.entries.map { it.source.lang }.distinct(),
     )
 }
 
 private fun GroupView.matches(f: HomeFilters): Boolean {
     if (f.lang != null && f.lang !in langs) return false
-    if (f.needsDetails) {
+    // Kalau server sumber sudah menyaring, tidak perlu cek lagi. Kalau belum, pakai info komik.
+    if (f.needsDetails && !serverOk) {
         if (!loaded) return false
         if (f.region != null && region != f.region) return false
         if (!genres.containsAll(f.genres)) return false
@@ -472,7 +859,108 @@ private fun GroupView.matches(f: HomeFilters): Boolean {
     return true
 }
 
-private val RankColor = Color(0xFFFFA000)
+// ---------------------------------------------------------------------------
+// Bendera datar (digambar, bukan emoji)
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun FlagBadge(region: ComicRegion, modifier: Modifier = Modifier, width: Dp = 30.dp) {
+    val shape = RoundedCornerShape(3.dp)
+    Canvas(
+        modifier = modifier
+            .size(width = width, height = width * 2 / 3)
+            .clip(shape)
+            .border(0.75.dp, Color.Black.copy(alpha = 0.3f), shape),
+    ) {
+        when (region) {
+            ComicRegion.INDONESIA -> drawIndonesia()
+            ComicRegion.JAPAN -> drawJapan()
+            ComicRegion.CHINA -> drawChina()
+            ComicRegion.KOREA -> drawKorea()
+        }
+    }
+}
+
+private fun DrawScope.drawIndonesia() {
+    drawRect(Color(0xFFE70011), size = Size(size.width, size.height / 2))
+    drawRect(Color.White, topLeft = Offset(0f, size.height / 2), size = Size(size.width, size.height / 2))
+}
+
+private fun DrawScope.drawJapan() {
+    drawRect(Color.White)
+    drawCircle(Color(0xFFBC002D), radius = size.height * 0.3f, center = Offset(size.width / 2, size.height / 2))
+}
+
+private fun DrawScope.drawStar(center: Offset, outer: Float, pointAngle: Float, color: Color) {
+    val inner = outer * 0.382f
+    val path = Path()
+    for (i in 0 until 10) {
+        val radius = if (i % 2 == 0) outer else inner
+        val angle = pointAngle + i * PI.toFloat() / 5f
+        val x = center.x + radius * cos(angle)
+        val y = center.y + radius * sin(angle)
+        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+    }
+    path.close()
+    drawPath(path, color)
+}
+
+private fun DrawScope.drawChina() {
+    val u = size.width / 30f
+    val yellow = Color(0xFFFFDE00)
+    drawRect(Color(0xFFDE2910))
+    val big = Offset(5 * u, 5 * u)
+    drawStar(big, 3 * u, -PI.toFloat() / 2f, yellow)
+    listOf(Offset(10 * u, 2 * u), Offset(12 * u, 4 * u), Offset(12 * u, 7 * u), Offset(10 * u, 9 * u)).forEach { p ->
+        val toBig = atan2(big.y - p.y, big.x - p.x)
+        drawStar(p, 1 * u, toBig, yellow)
+    }
+}
+
+private fun DrawScope.drawKorea() {
+    val w = size.width
+    val h = size.height
+    val red = Color(0xFFCD2E3A)
+    val blue = Color(0xFF0047A0)
+    val black = Color.Black
+    drawRect(Color.White)
+
+    val c = Offset(w / 2, h / 2)
+    val r = h / 4
+    rotate(degrees = -33.7f, pivot = c) {
+        drawArc(red, 180f, 180f, true, Offset(c.x - r, c.y - r), Size(2 * r, 2 * r))
+        drawArc(blue, 0f, 180f, true, Offset(c.x - r, c.y - r), Size(2 * r, 2 * r))
+        drawCircle(red, r / 2, Offset(c.x - r / 2, c.y))
+        drawCircle(blue, r / 2, Offset(c.x + r / 2, c.y))
+    }
+
+    // Empat trigram di sudut. Semua pola simetris, jadi arah susunan tidak berpengaruh.
+    val dx = 0.28f * w
+    val dy = dx * h / w
+    val t = 0.06f * h
+    val g = 0.05f * h
+    val len = 0.28f * h
+    val gap = 0.07f * h
+
+    fun trigram(center: Offset, degrees: Float, broken: List<Boolean>) {
+        rotate(degrees = degrees, pivot = center) {
+            broken.forEachIndexed { i, isBroken ->
+                val x = center.x + (i - 1) * (t + g) - t / 2
+                if (isBroken) {
+                    val part = (len - gap) / 2
+                    drawRect(black, Offset(x, center.y - len / 2), Size(t, part))
+                    drawRect(black, Offset(x, center.y + gap / 2), Size(t, part))
+                } else {
+                    drawRect(black, Offset(x, center.y - len / 2), Size(t, len))
+                }
+            }
+        }
+    }
+    trigram(Offset(c.x - dx, c.y - dy), 33.7f, listOf(false, false, false)) // kiri atas: tiga garis penuh
+    trigram(Offset(c.x + dx, c.y + dy), 33.7f, listOf(true, true, true)) // kanan bawah: tiga garis putus
+    trigram(Offset(c.x + dx, c.y - dy), -33.7f, listOf(true, false, true)) // kanan atas
+    trigram(Offset(c.x - dx, c.y + dy), -33.7f, listOf(false, true, false)) // kiri bawah
+}
 
 // ---------------------------------------------------------------------------
 // UI
@@ -482,15 +970,14 @@ private val RankColor = Color(0xFFFFA000)
 fun HomeFeedContent() {
     val navigator = LocalNavigator.currentOrThrow
     val viewModel = metroViewModel<HomeFeedViewModel>()
+    val state by viewModel.state.collectAsStateWithLifecycle()
     val prefs = viewModel.libraryPreferences
     val columns by prefs.homeColumns.collectAsState()
-    val showRank by prefs.homeShowRank.collectAsState()
     val showChapter by prefs.homeShowChapter.collectAsState()
     val showGenres by prefs.homeShowGenres.collectAsState()
     val showFlag by prefs.homeShowFlag.collectAsState()
     val showLang by prefs.homeShowLang.collectAsState()
     val showDetails = showChapter || showGenres || showFlag
-    val state by viewModel.state.collectAsStateWithLifecycle()
 
     var pickerOpen by remember { mutableStateOf(false) }
     var filterOpen by remember { mutableStateOf(false) }
@@ -499,12 +986,16 @@ fun HomeFeedContent() {
     val filters = state.filters
     val views = remember(state) { state.views() }
     val shown = remember(views, filters) { views.filter { it.matches(filters) } }
-    val waiting = if (filters.needsDetails) views.count { it.pending } else 0
+    val waiting = if (filters.needsDetails) views.count { !it.serverOk && !it.loaded && it.pending } else 0
 
-    // Kalau filter asal/genre aktif, ambil info semua komik (bukan hanya yang terlihat)
-    LaunchedEffect(filters.needsDetails, state.groups.size) {
+    // Filter aktif: untuk komik yang tidak disaring server sumber, ambil genre/asalnya saja
+    // (tanpa daftar chapter, jadi dua kali lebih ringan) dan secara paralel.
+    LaunchedEffect(filters, state.groups.size, state.serverSources) {
         if (filters.needsDetails) {
-            viewModel.ensureDetails(state.groups.flatMap { it.entries })
+            val entries = state.groups
+                .filter { g -> g.entries.none { it.source.id in state.serverSources } }
+                .flatMap { it.entries }
+            viewModel.ensureDetails(entries, withChapters = false)
         }
     }
 
@@ -559,10 +1050,10 @@ fun HomeFeedContent() {
                     )
                 }
             }
-            itemsIndexed(shown, key = { _, v -> v.group.key }) { index, view ->
+            items(shown, key = { it.group.key }) { view ->
                 val group = view.group
-                LaunchedEffect(group.key, group.entries.size, showDetails) {
-                    if (showDetails) viewModel.ensureDetails(group.entries)
+                LaunchedEffect(group.key, group.entries.size, showChapter, showDetails) {
+                    if (showDetails) viewModel.ensureDetails(group.entries, withChapters = showChapter)
                 }
                 Column(
                     modifier = Modifier
@@ -606,63 +1097,46 @@ fun HomeFeedContent() {
                                     .padding(horizontal = 6.dp, vertical = 2.dp),
                             )
                         }
-                        // Bendera asal komik
+                        // Bendera asal komik (datar, tanpa latar)
                         view.region?.takeIf { showFlag }?.let { region ->
-                            Text(
-                                text = region.flag,
+                            FlagBadge(
+                                region = region,
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
-                                    .padding(6.dp)
-                                    .background(Color.White, RoundedCornerShape(6.dp))
-                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                    .padding(6.dp),
                             )
                         }
                     }
-                    Row(
+                    Text(
+                        text = group.title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(top = 6.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        if (showRank) {
-                            Text(
-                                text = "${index + 1}",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = RankColor,
-                                modifier = Modifier.padding(end = 8.dp),
-                            )
-                        }
-                        Column {
-                            Text(
-                                text = group.title,
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val subtitle = when {
-                                !showChapter -> ""
-                                view.chapter != null -> view.chapter
-                                view.pending -> "Memuat..."
-                                else -> ""
-                            }
-                            if (subtitle.isNotEmpty()) {
-                                Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (showGenres && view.genres.isNotEmpty()) {
-                                Text(
-                                    text = view.genres.take(3).joinToString(" · "),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                    )
+                    val subtitle = when {
+                        !showChapter -> ""
+                        view.chapter != null -> view.chapter
+                        view.chapterPending -> "Memuat..."
+                        else -> ""
+                    }
+                    if (subtitle.isNotEmpty()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (showGenres && view.genres.isNotEmpty()) {
+                        Text(
+                            text = view.genres.take(3).joinToString(" · "),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
@@ -703,13 +1177,14 @@ fun HomeFeedContent() {
     }
 
     if (filterOpen) {
-        val genreOptions = (views.flatMap { it.genres } + filters.genres)
+        val genreOptions = (BaseGenres + state.genreCatalog + state.details.values.flatMap { it.genres } + filters.genres)
             .distinct()
             .sortedWith(String.CASE_INSENSITIVE_ORDER)
-        FilterDialog(
+        FilterScreen(
             filters = filters,
             languages = state.allSources.map { it.lang }.distinct().sorted(),
             genres = genreOptions,
+            sourceGenres = state.genreCatalog,
             onDismiss = { filterOpen = false },
             onApply = {
                 filterOpen = false
@@ -799,67 +1274,145 @@ private fun SourcePickerDialog(
 }
 
 @Composable
-private fun FilterDialog(
+private fun FilterScreen(
     filters: HomeFilters,
     languages: List<String>,
     genres: List<String>,
+    sourceGenres: Set<String>,
     onDismiss: () -> Unit,
     onApply: (HomeFilters) -> Unit,
 ) {
     var region by remember { mutableStateOf(filters.region) }
     var lang by remember { mutableStateOf(filters.lang) }
     var picked by remember { mutableStateOf(filters.genres) }
+    var query by remember { mutableStateOf("") }
 
-    AlertDialog(
+    val count = (if (region != null) 1 else 0) + (if (lang != null) 1 else 0) + picked.size
+    val visibleGenres = genres.filter { query.isBlank() || it.contains(query.trim(), ignoreCase = true) }
+
+    Dialog(
         onDismissRequest = onDismiss,
-        title = { Text("Filter") },
-        text = {
-            LazyColumn(Modifier.heightIn(max = 440.dp)) {
-                item { SectionTitle("Asal komik") }
-                item { OptionRow("Semua", region == null) { region = null } }
-                items(ComicRegion.entries.toList()) { r ->
-                    OptionRow("${r.flag} ${r.label}", region == r) { region = r }
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Filter",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = {
+                            region = null
+                            lang = null
+                            picked = emptySet()
+                        },
+                    ) { Text("Reset") }
                 }
 
-                item { SectionTitle("Bahasa terjemahan (sub)") }
-                item { OptionRow("Semua", lang == null) { lang = null } }
-                items(languages) { code ->
-                    OptionRow("${languageName(code)} (${shortLang(code)})", lang == code) { lang = code }
-                }
-
-                item { SectionTitle("Genre") }
-                if (genres.isEmpty()) {
-                    item {
-                        Text(
-                            "Genre muncul setelah info komik selesai dimuat. Gulir daftar komik dulu.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
-                items(genres) { genre ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { picked = if (genre in picked) picked - genre else picked + genre }
-                            .padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
+                ) {
+                    SectionTitle("Asal komik")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Checkbox(checked = genre in picked, onCheckedChange = null)
-                        Text(genre, Modifier.padding(start = 8.dp))
+                        FilterChip(
+                            selected = region == null,
+                            onClick = { region = null },
+                            label = { Text("Semua") },
+                        )
+                        ComicRegion.entries.forEach { r ->
+                            FilterChip(
+                                selected = region == r,
+                                onClick = { region = if (region == r) null else r },
+                                label = { Text(r.label) },
+                                leadingIcon = { FlagBadge(r, width = 22.dp) },
+                            )
+                        }
+                    }
+
+                    SectionTitle("Bahasa terjemahan (sub)")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        FilterChip(
+                            selected = lang == null,
+                            onClick = { lang = null },
+                            label = { Text("Semua") },
+                        )
+                        languages.forEach { code ->
+                            FilterChip(
+                                selected = lang == code,
+                                onClick = { lang = if (lang == code) null else code },
+                                label = { Text(languageName(code)) },
+                            )
+                        }
+                    }
+
+                    SectionTitle(if (picked.isEmpty()) "Genre" else "Genre (${picked.size} dipilih)")
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        label = { Text("Cari genre") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = "Genre bertanda * didukung langsung oleh sumbermu (lebih cepat dan lengkap).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        visibleGenres.forEach { genre ->
+                            FilterChip(
+                                selected = genre in picked,
+                                onClick = { picked = if (genre in picked) picked - genre else picked + genre },
+                                label = { Text(if (genre in sourceGenres) "$genre *" else genre) },
+                            )
+                        }
+                    }
+                    if (visibleGenres.isEmpty()) {
+                        Text("Tidak ada genre yang cocok.", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Batal") }
+                    Button(
+                        onClick = { onApply(HomeFilters(region, lang, picked)) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(if (count > 0) "Terapkan ($count)" else "Terapkan")
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = { onApply(HomeFilters(region, lang, picked)) }) { Text("Terapkan") }
-        },
-        dismissButton = {
-            Row {
-                TextButton(onClick = { onApply(HomeFilters()) }) { Text("Reset") }
-                TextButton(onClick = onDismiss) { Text("Batal") }
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -867,20 +1420,6 @@ private fun SectionTitle(text: String) {
     Text(
         text = text,
         style = MaterialTheme.typography.titleSmall,
-        modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
+        modifier = Modifier.padding(top = 16.dp, bottom = 8.dp),
     )
-}
-
-@Composable
-private fun OptionRow(label: String, selected: Boolean, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RadioButton(selected = selected, onClick = null)
-        Text(label, Modifier.padding(start = 8.dp))
-    }
 }
