@@ -48,6 +48,8 @@ import eu.kanade.tachiyomi.util.system.isReleaseBuildType
 import eu.kanade.tachiyomi.util.system.isShizukuInstalled
 import eu.kanade.tachiyomi.util.system.powerManager
 import eu.kanade.tachiyomi.util.system.setDefaultSettings
+import eu.kanade.tachiyomi.ui.library.homeLabel
+import eu.kanade.tachiyomi.ui.library.homeText
 import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.system.workManager
 import kotlinx.coroutines.Dispatchers
@@ -297,45 +299,59 @@ object SettingsAdvancedScreen : SearchableSettings {
     private fun getLibraryGroup(
         libraryPreferences: LibraryPreferences,
     ): Preference.PreferenceGroup {
-        val scope = rememberCoroutineScope()
         val context = LocalContext.current
+        val reloaded = homeText("Beranda dimuat ulang", "Home reloaded")
+        val cleared = homeText("Cache info komik dihapus", "Comic info cache cleared")
+        val reset = homeText("Pengaturan Beranda dikembalikan", "Home settings reset")
 
         return Preference.PreferenceGroup(
-            title = stringResource(MR.strings.label_library),
+            title = homeLabel(),
             preferenceItems = listOf(
                 Preference.PreferenceItem.TextPreference(
-                    title = stringResource(MR.strings.pref_refresh_library_covers),
-                    onClick = { scope.launch { MetadataUpdateWorker.startNow(context.workManager) } },
-                ),
-                Preference.PreferenceItem.TextPreference(
-                    title = stringResource(MR.strings.pref_reset_viewer_flags),
-                    subtitle = stringResource(MR.strings.pref_reset_viewer_flags_summary),
+                    title = homeText("Muat ulang Beranda", "Reload Home"),
+                    subtitle = homeText(
+                        "Ambil ulang daftar komik dari semua sumber",
+                        "Fetch the comic list from all sources again",
+                    ),
                     onClick = {
-                        scope.launch {
-                            val success = context.appGraph.resetViewerFlags.await()
-                            val message = if (success) {
-                                MR.strings.pref_reset_viewer_flags_success
-                            } else {
-                                MR.strings.pref_reset_viewer_flags_error
-                            }
-                            context.toast(message)
-                        }
+                        libraryPreferences.homeRefreshTick.set(System.currentTimeMillis())
+                        context.toast(reloaded)
                     },
                 ),
-                Preference.PreferenceItem.SwitchPreference(
-                    preference = libraryPreferences.updateMangaTitles,
-                    title = stringResource(MR.strings.pref_update_library_manga_titles),
-                    subtitle = stringResource(MR.strings.pref_update_library_manga_titles_summary),
+                Preference.PreferenceItem.TextPreference(
+                    title = homeText("Hapus cache info komik", "Clear comic info cache"),
+                    subtitle = homeText(
+                        "Genre, chapter, bendera, dan judul alternatif disimpan di HP. Hapus kalau datanya terasa salah.",
+                        "Genres, chapters, flags and alternative titles are stored on the device. Clear if the data looks wrong.",
+                    ),
+                    onClick = {
+                        libraryPreferences.homeClearCacheTick.set(System.currentTimeMillis())
+                        context.toast(cleared)
+                    },
                 ),
-                Preference.PreferenceItem.SwitchPreference(
-                    preference = libraryPreferences.disallowNonAsciiFilenames,
-                    title = stringResource(MR.strings.pref_disallow_non_ascii_filenames),
-                    subtitle = stringResource(MR.strings.pref_disallow_non_ascii_filenames_details),
-                ),
-                Preference.PreferenceItem.SwitchPreference(
-                    preference = libraryPreferences.enableChapterNameHash,
-                    title = stringResource(MR.strings.pref_enable_chapter_name_hash),
-                    subtitle = stringResource(MR.strings.pref_enable_chapter_name_hash_details),
+                Preference.PreferenceItem.TextPreference(
+                    title = homeText("Kembalikan pengaturan Beranda", "Reset Home settings"),
+                    subtitle = homeText(
+                        "Semua pengaturan tampilan dan daftar Beranda kembali ke bawaan",
+                        "All Home appearance and list settings go back to defaults",
+                    ),
+                    onClick = {
+                        listOf<tachiyomi.core.common.preference.Preference<*>>(
+                            libraryPreferences.homeListType,
+                            libraryPreferences.homeTitleLanguage,
+                            libraryPreferences.homeColumns,
+                            libraryPreferences.homeMergeDuplicates,
+                            libraryPreferences.homeShowChapter,
+                            libraryPreferences.homeShowGenres,
+                            libraryPreferences.homeShowFlag,
+                            libraryPreferences.homeShowLang,
+                            libraryPreferences.homeHdCovers,
+                            libraryPreferences.homeMarkLibrary,
+                            libraryPreferences.homeHideAdult,
+                            libraryPreferences.homeChapterTtlMinutes,
+                        ).forEach { it.delete() }
+                        context.toast(reset)
+                    },
                 ),
             ),
         )
