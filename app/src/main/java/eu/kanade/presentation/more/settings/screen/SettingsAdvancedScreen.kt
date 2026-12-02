@@ -346,9 +346,12 @@ object SettingsAdvancedScreen : SearchableSettings {
                             libraryPreferences.homeShowFlag,
                             libraryPreferences.homeShowLang,
                             libraryPreferences.homeHdCovers,
+                            libraryPreferences.homeExternalInfo,
+                            libraryPreferences.homeExternalCover,
                             libraryPreferences.homeMarkLibrary,
                             libraryPreferences.homeHideAdult,
                             libraryPreferences.homeChapterTtlMinutes,
+                            libraryPreferences.homeLatestWindowHours,
                         ).forEach { it.delete() }
                         context.toast(reset)
                     },
