@@ -83,6 +83,22 @@ object SettingsLibraryScreen : SearchableSettings {
                     valueRange = 2..4,
                 ),
                 Preference.PreferenceItem.SwitchPreference(
+                    preference = libraryPreferences.homeExternalCover,
+                    title = homeText("Sampul dari AniList dkk", "Covers from AniList and others"),
+                    subtitle = homeText(
+                        "Kalau komiknya ketemu di AniList, Kitsu, atau MyAnimeList, pakai sampul kualitas tinggi di sana. Kalau tidak, sampul dari sumber.",
+                        "If the comic is found on AniList, Kitsu or MyAnimeList, use the high-quality cover there. Otherwise the source cover.",
+                    ),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = libraryPreferences.homeExternalInfo,
+                    title = homeText("Info dari AniList dkk", "Info from AniList and others"),
+                    subtitle = homeText(
+                        "Genre, asal, skor, dan judul alternatif dicari di situs info. Kalau tidak ketemu, memakai data dari sumber.",
+                        "Genres, origin, score and alternative titles are looked up on info sites. If not found, the source data is used.",
+                    ),
+                ),
+                Preference.PreferenceItem.SwitchPreference(
                     preference = libraryPreferences.homeHdCovers,
                     title = homeText("Sampul HD", "HD covers"),
                     subtitle = homeText(
@@ -153,10 +169,20 @@ object SettingsLibraryScreen : SearchableSettings {
                     ),
                     title = homeText("Kesegaran data chapter", "Chapter data freshness"),
                 ),
+                Preference.PreferenceItem.ListPreference(
+                    preference = libraryPreferences.homeLatestWindowHours,
+                    entries = mapOf(
+                        0 to homeText("Tampilkan semua", "Show all"),
+                        24 to homeText("24 jam terakhir", "Last 24 hours"),
+                        72 to homeText("3 hari terakhir", "Last 3 days"),
+                        168 to homeText("7 hari terakhir", "Last 7 days"),
+                    ),
+                    title = homeText("Batas usia di mode Terbaru", "Age limit in Latest mode"),
+                ),
                 Preference.PreferenceItem.InfoPreference(
                     title = homeText(
-                        "Populer atau Terbaru dan pilihan sumber diatur lewat bilah atas halaman Beranda.",
-                        "Popular or Latest and the source selection are set from the top bar of the Home page.",
+                        "Populer, Terbaru, dan Pustaka dipilih lewat tombol di bawah bilah atas Beranda. Sumber dipilih lewat ikon di kanan atas.",
+                        "Popular, Latest and Library are chosen with the buttons under the top bar. Sources are chosen with the icon at the top right.",
                     ),
                 ),
             ),
