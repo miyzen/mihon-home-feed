@@ -146,7 +146,7 @@ class LibraryPreferences(
 
     val homeShowChapter: Preference<Boolean> = preferenceStore.getBoolean("home_feed_show_chapter", true)
 
-    val homeShowGenres: Preference<Boolean> = preferenceStore.getBoolean("home_feed_show_genres", true)
+    val homeShowGenres: Preference<Boolean> = preferenceStore.getBoolean("home_feed_show_genres", false)
 
     val homeShowFlag: Preference<Boolean> = preferenceStore.getBoolean("home_feed_show_flag", true)
 
@@ -154,6 +154,12 @@ class LibraryPreferences(
 
     /** Coba ambil sampul ukuran penuh (lebih tajam, lebih boros data). */
     val homeHdCovers: Preference<Boolean> = preferenceStore.getBoolean("home_feed_hd_covers", true)
+
+    /** Cari genre, asal, skor, dan judul alternatif di AniList, Kitsu, dan MyAnimeList. */
+    val homeExternalInfo: Preference<Boolean> = preferenceStore.getBoolean("home_feed_external_info", true)
+
+    /** Pakai sampul dari situs info kalau ketemu; kalau tidak, sampul dari sumber. */
+    val homeExternalCover: Preference<Boolean> = preferenceStore.getBoolean("home_feed_external_cover", true)
 
     /** Beri penanda di sampul komik yang sudah ada di pustaka. */
     val homeMarkLibrary: Preference<Boolean> = preferenceStore.getBoolean("home_feed_mark_library", true)
@@ -163,6 +169,9 @@ class LibraryPreferences(
 
     /** Berapa menit data chapter dianggap masih segar sebelum diambil ulang. */
     val homeChapterTtlMinutes: Preference<Int> = preferenceStore.getInt("home_feed_chapter_ttl_minutes", 180)
+
+    /** Mode Terbaru: sembunyikan komik yang update chapternya lebih lama dari ini (jam). 0 = tampilkan semua. */
+    val homeLatestWindowHours: Preference<Int> = preferenceStore.getInt("home_feed_latest_window_hours", 0)
 
     /** Penanda dari Pengaturan: ubah nilainya untuk memuat ulang Beranda. */
     val homeRefreshTick: Preference<Long> = preferenceStore.getLong("home_feed_refresh_tick", 0L)
