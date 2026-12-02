@@ -1,5 +1,12 @@
 package eu.kanade.tachiyomi.ui.library
 
+import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.await
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -11,9 +18,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,7 +46,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -96,9 +104,11 @@ import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.ui.manga.MangaScreen
+import java.util.Calendar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -111,20 +121,25 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeout
 import mihon.domain.manga.model.toDomainManga
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Bookmark
-import mihon.icons.materialsymbols.rounded.CollectionsBookmark
 import mihon.icons.materialsymbols.rounded.FilterList
 import mihon.icons.materialsymbols.rounded.TravelExplore
 import org.json.JSONArray
 import org.json.JSONObject
 import tachiyomi.core.common.preference.PreferenceStore
+import tachiyomi.domain.category.interactor.GetCategories
+import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.library.model.LibraryManga
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.manga.interactor.GetLibraryManga
+import tachiyomi.domain.manga.interactor.GetManga
 import tachiyomi.domain.manga.interactor.NetworkToLocalManga
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.asMangaCover
@@ -172,6 +187,15 @@ data class HomeFilters(
 }
 
 /** Info tambahan satu komik di satu sumber. Disimpan di cache supaya cepat saat dibuka lagi. */
+/** Penyaring Pustaka: kategori, genre, dan hanya yang belum dibaca. */
+data class LibraryFilters(
+    val category: Long? = null,
+    val genres: Set<String> = emptySet(),
+    val unreadOnly: Boolean = false,
+) {
+    val activeCount: Int get() = (if (category != null) 1 else 0) + genres.size + (if (unreadOnly) 1 else 0)
+}
+
 data class ComicDetail(
     val genres: List<String>,
     val region: ComicRegion?,
@@ -189,6 +213,7 @@ private const val CHAPTER_TTL = 3L * 60 * 60 * 1000 // chapter dianggap basi set
 private const val LATEST_TTL = 10L * 60 * 1000 // mode "Terbaru": basi setelah 10 menit
 private const val MAX_CACHE = 1500
 private const val DETAIL_CONCURRENCY = 8
+private const val SOURCE_TIMEOUT_MS = 20_000L // sumber yang menggantung tidak menahan yang lain
 
 private val NonAlphanumeric = Regex("[^\\p{L}\\p{N}]+")
 private val Dashes = Regex("[-_]+")
@@ -313,7 +338,7 @@ private fun timeAgo(millis: Long): String? {
     val minutes = diff / 60_000L
     return when {
         minutes < 1L -> "baru saja"
-        minutes < 60L -> "$minutes menit"
+        minutes < 60L -> "$minutes mnt"
         minutes < 60L * 24 -> "${minutes / 60} jam"
         minutes < 60L * 24 * 30 -> "${minutes / (60 * 24)} hari"
         minutes < 60L * 24 * 365 -> "${minutes / (60 * 24 * 30)} bln"
@@ -393,6 +418,7 @@ private fun regionFromAliases(aliases: List<String>): ComicRegion? {
 private fun mergeByAliases(
     groups: List<HomeFeedViewModel.Group>,
     details: Map<Long, ComicDetail>,
+    external: Map<String, ExternalInfo> = emptyMap(),
 ): List<HomeFeedViewModel.Group> {
     if (groups.size < 2) return groups
     val parent = IntArray(groups.size) { it }
@@ -414,6 +440,14 @@ private fun mergeByAliases(
     groups.forEachIndexed { i, g ->
         val keys = HashSet<String>()
         keys += "t:${g.key}"
+        external[normalizeTitle(g.title)]?.titles?.forEach { alias ->
+            val norm = normalizeTitle(alias)
+            if (scriptOf(alias) == TitleScript.LATIN) {
+                if (norm.length >= 6) keys += "t:$norm"
+            } else if (norm.length >= 2) {
+                keys += "n:$norm"
+            }
+        }
         g.entries.forEach { e ->
             val own = normalizeTitle(e.manga.title)
             if (scriptOf(e.manga.title) != TitleScript.LATIN && own.length >= 2) keys += "n:$own"
@@ -449,17 +483,23 @@ private fun mergeByAliases(
 private class TitleCandidate(val text: String, val sourceLang: String?)
 
 /** Pilih judul yang ditampilkan sesuai pengaturan bahasa judul. Kalau tidak ada, pakai judul bawaan. */
-private fun pickTitle(group: HomeFeedViewModel.Group, details: Map<Long, ComicDetail>, lang: String): String {
+private fun pickTitle(
+    group: HomeFeedViewModel.Group,
+    details: Map<Long, ComicDetail>,
+    lang: String,
+    extra: List<String> = emptyList(),
+): String {
     val cands = ArrayList<TitleCandidate>()
     group.entries.forEach { cands += TitleCandidate(it.manga.title, it.source.lang) }
     group.entries.forEach { e -> details[e.manga.id]?.aliases?.forEach { cands += TitleCandidate(it, null) } }
+    extra.forEach { cands += TitleCandidate(it, null) }
     fun latin(predicate: (TitleCandidate) -> Boolean): String? =
         cands.firstOrNull { scriptOf(it.text) == TitleScript.LATIN && predicate(it) }?.text
     val picked = when (lang) {
         "ko" -> cands.firstOrNull { scriptOf(it.text) == TitleScript.HANGUL }?.text
         "ja" -> cands.firstOrNull { scriptOf(it.text) == TitleScript.KANA }?.text
         "zh" -> cands.firstOrNull { scriptOf(it.text) == TitleScript.HAN }?.text
-        "en" -> latin { it.sourceLang == "en" } ?: latin { true }
+        "en" -> latin { it.sourceLang == "en" } ?: extra.firstOrNull { scriptOf(it) == TitleScript.LATIN } ?: latin { true }
         "id" -> latin { it.sourceLang == "id" } ?: latin { it.sourceLang != "en" } ?: latin { true }
         else -> null
     }
@@ -551,8 +591,326 @@ private fun decodeCache(json: String): Map<Long, ComicDetail> {
 }
 
 // ---------------------------------------------------------------------------
+// Info dan sampul dari situs info (AniList, Kitsu, MyAnimeList).
+// Kalau komiknya tidak ketemu di situ, tetap memakai data dari sumbernya.
+// ---------------------------------------------------------------------------
+
+data class ExternalInfo(
+    val provider: String,
+    val coverUrl: String?,
+    val genres: List<String>,
+    val region: ComicRegion?,
+    /** Semua judul dan sinonim: Inggris, romaji, asli (Hangul/Kana/Han), lalu lainnya. */
+    val titles: List<String>,
+    /** Skor 0-10, null kalau tidak ada. */
+    val score: Float?,
+    val fetchedAt: Long,
+)
+
+private const val EXTERNAL_TTL = 30L * 24 * 60 * 60 * 1000 // hasil ketemu: simpan 30 hari
+private const val EXTERNAL_MISS_TTL = 3L * 24 * 60 * 60 * 1000 // tidak ketemu: coba lagi setelah 3 hari
+private const val MAX_EXTERNAL = 1500
+
+private fun regionFromCountry(code: String?): ComicRegion? = when (code?.uppercase()) {
+    "KR" -> ComicRegion.KOREA
+    "JP" -> ComicRegion.JAPAN
+    "CN", "TW", "HK" -> ComicRegion.CHINA
+    "ID" -> ComicRegion.INDONESIA
+    else -> null
+}
+
+private fun regionFromType(type: String?): ComicRegion? {
+    val t = type?.lowercase().orEmpty()
+    return when {
+        "novel" in t -> null
+        "manhwa" in t -> ComicRegion.KOREA
+        "manhua" in t -> ComicRegion.CHINA
+        "manga" in t || "one-shot" in t || "oneshot" in t || "doujin" in t -> ComicRegion.JAPAN
+        else -> null
+    }
+}
+
+private fun JSONObject.str(key: String): String? =
+    if (isNull(key)) null else optString(key).trim().takeIf { it.isNotEmpty() }
+
+private fun JSONArray?.strings(): List<String> {
+    if (this == null) return emptyList()
+    val out = ArrayList<String>(length())
+    for (i in 0 until length()) {
+        if (!isNull(i)) optString(i).trim().takeIf { it.isNotEmpty() }?.let { out += it }
+    }
+    return out
+}
+
+/** Atur jeda antar permintaan supaya tidak kena batas laju (rate limit) situs info. */
+private class Throttle(private val gapMs: Long) {
+    private val mutex = Mutex()
+    private var last = 0L
+
+    @Volatile
+    var blockedUntil = 0L
+
+    suspend fun <T> run(block: suspend () -> T): T = mutex.withLock {
+        val wait = last + gapMs - System.currentTimeMillis()
+        if (wait > 0) delay(wait)
+        try {
+            block()
+        } finally {
+            last = System.currentTimeMillis()
+        }
+    }
+}
+
+private object ExternalLookup {
+
+    private val jsonType = "application/json".toMediaType()
+    private val anilist = Throttle(700)
+    private val kitsu = Throttle(400)
+    private val jikan = Throttle(1000)
+
+    /**
+     * Cari komik di AniList, lalu Kitsu, lalu MyAnimeList (Jikan). Hasil dipakai hanya kalau salah satu
+     * judulnya sama persis (setelah huruf besar/kecil dan tanda baca diabaikan) dengan judul yang kita punya.
+     */
+    suspend fun find(client: OkHttpClient, queries: List<String>, allTitles: List<String>): ExternalInfo? {
+        val terms = queries.map { it.trim() }.filter { it.length >= 2 }.distinct().take(2)
+        if (terms.isEmpty()) return null
+        val wanted = allTitles.map { normalizeTitle(it) }.filter { it.length >= 2 }.toSet()
+        if (wanted.isEmpty()) return null
+
+        for (q in terms) attempt { fromAniList(client, q, wanted) }?.let { return it }
+        for (q in terms) attempt { fromKitsu(client, q, wanted) }?.let { return it }
+        for (q in terms) attempt { fromJikan(client, q, wanted) }?.let { return it }
+        return null
+    }
+
+    private suspend fun attempt(block: suspend () -> ExternalInfo?): ExternalInfo? = try {
+        withTimeout(10_000) { block() }
+    } catch (e: TimeoutCancellationException) {
+        null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun matches(titles: List<String>, wanted: Set<String>): Boolean =
+        titles.any { normalizeTitle(it) in wanted }
+
+    private suspend fun fromAniList(client: OkHttpClient, term: String, wanted: Set<String>): ExternalInfo? {
+        if (System.currentTimeMillis() < anilist.blockedUntil) return null
+        val query = "query (\$search: String) { Page(page: 1, perPage: 6) { " +
+            "media(search: \$search, type: MANGA, sort: SEARCH_MATCH) { " +
+            "title { romaji english native } synonyms coverImage { extraLarge large } " +
+            "genres countryOfOrigin averageScore } } }"
+        val payload = JSONObject()
+            .put("query", query)
+            .put("variables", JSONObject().put("search", term))
+            .toString()
+        val request = Request.Builder()
+            .url("https://graphql.anilist.co")
+            .header("Accept", "application/json")
+            .post(payload.toRequestBody(jsonType))
+            .build()
+        val text = anilist.run {
+            client.newCall(request).await().use { response ->
+                when {
+                    response.code == 429 -> {
+                        val wait = response.header("Retry-After")?.toLongOrNull() ?: 60L
+                        anilist.blockedUntil = System.currentTimeMillis() + wait * 1000
+                        null
+                    }
+                    !response.isSuccessful -> null
+                    else -> response.body.string()
+                }
+            }
+        } ?: return null
+
+        val media = JSONObject(text).optJSONObject("data")?.optJSONObject("Page")?.optJSONArray("media")
+            ?: return null
+        for (i in 0 until media.length()) {
+            val m = media.getJSONObject(i)
+            val title = m.optJSONObject("title")
+            val titles = ArrayList<String>()
+            listOf("english", "romaji", "native").forEach { k -> title?.str(k)?.let { titles += it } }
+            titles += m.optJSONArray("synonyms").strings()
+            if (!matches(titles, wanted)) continue
+            val cover = m.optJSONObject("coverImage")?.let { it.str("extraLarge") ?: it.str("large") }
+            val score = m.optInt("averageScore", 0).takeIf { it > 0 }?.let { it / 10f }
+            return ExternalInfo(
+                provider = "AniList",
+                coverUrl = cover,
+                genres = cleanGenres(m.optJSONArray("genres").strings()),
+                region = regionFromCountry(m.str("countryOfOrigin")),
+                titles = titles.distinct().take(12),
+                score = score,
+                fetchedAt = System.currentTimeMillis(),
+            )
+        }
+        return null
+    }
+
+    private suspend fun fromKitsu(client: OkHttpClient, term: String, wanted: Set<String>): ExternalInfo? {
+        val url = "https://kitsu.io/api/edge/manga".toHttpUrl().newBuilder()
+            .addQueryParameter("filter[text]", term)
+            .addQueryParameter("page[limit]", "6")
+            .addQueryParameter("include", "genres")
+            .build()
+        val request = Request.Builder().url(url).header("Accept", "application/vnd.api+json").build()
+        val text = kitsu.run {
+            client.newCall(request).await().use { if (it.isSuccessful) it.body.string() else null }
+        } ?: return null
+
+        val root = JSONObject(text)
+        val data = root.optJSONArray("data") ?: return null
+        val genreNames = HashMap<String, String>()
+        val included = root.optJSONArray("included")
+        if (included != null) {
+            for (i in 0 until included.length()) {
+                val o = included.getJSONObject(i)
+                if (o.optString("type") == "genres") {
+                    o.optJSONObject("attributes")?.str("name")?.let { genreNames[o.optString("id")] = it }
+                }
+            }
+        }
+        for (i in 0 until data.length()) {
+            val d = data.getJSONObject(i)
+            val a = d.optJSONObject("attributes") ?: continue
+            val titles = ArrayList<String>()
+            a.str("canonicalTitle")?.let { titles += it }
+            a.optJSONObject("titles")?.let { t -> t.keys().forEach { k -> t.str(k)?.let { v -> titles += v } } }
+            titles += a.optJSONArray("abbreviatedTitles").strings()
+            if (!matches(titles, wanted)) continue
+            val poster = a.optJSONObject("posterImage")
+            val genreRefs = d.optJSONObject("relationships")?.optJSONObject("genres")?.optJSONArray("data")
+            val genres = ArrayList<String>()
+            if (genreRefs != null) {
+                for (j in 0 until genreRefs.length()) {
+                    genreNames[genreRefs.getJSONObject(j).optString("id")]?.let { genres += it }
+                }
+            }
+            return ExternalInfo(
+                provider = "Kitsu",
+                coverUrl = poster?.let { it.str("original") ?: it.str("large") },
+                genres = cleanGenres(genres),
+                region = regionFromType(a.str("subtype") ?: a.str("mangaType")),
+                titles = titles.distinct().take(12),
+                score = a.str("averageRating")?.toFloatOrNull()?.let { it / 10f },
+                fetchedAt = System.currentTimeMillis(),
+            )
+        }
+        return null
+    }
+
+    private suspend fun fromJikan(client: OkHttpClient, term: String, wanted: Set<String>): ExternalInfo? {
+        val url = "https://api.jikan.moe/v4/manga".toHttpUrl().newBuilder()
+            .addQueryParameter("q", term)
+            .addQueryParameter("limit", "6")
+            .build()
+        val request = Request.Builder().url(url).header("Accept", "application/json").build()
+        val text = jikan.run {
+            client.newCall(request).await().use { if (it.isSuccessful) it.body.string() else null }
+        } ?: return null
+
+        val data = JSONObject(text).optJSONArray("data") ?: return null
+        for (i in 0 until data.length()) {
+            val d = data.getJSONObject(i)
+            val titles = ArrayList<String>()
+            listOf("title_english", "title", "title_japanese").forEach { k -> d.str(k)?.let { titles += it } }
+            d.optJSONArray("titles")?.let { arr ->
+                for (j in 0 until arr.length()) arr.getJSONObject(j).str("title")?.let { titles += it }
+            }
+            titles += d.optJSONArray("title_synonyms").strings()
+            if (!matches(titles, wanted)) continue
+            val jpg = d.optJSONObject("images")?.optJSONObject("jpg")
+            val genres = ArrayList<String>()
+            d.optJSONArray("genres")?.let { arr ->
+                for (j in 0 until arr.length()) arr.getJSONObject(j).str("name")?.let { genres += it }
+            }
+            val score = d.optDouble("score", 0.0).toFloat().takeIf { it > 0f }
+            return ExternalInfo(
+                provider = "MyAnimeList",
+                coverUrl = jpg?.let { it.str("large_image_url") ?: it.str("image_url") },
+                genres = cleanGenres(genres),
+                region = regionFromType(d.str("type")),
+                titles = titles.distinct().take(12),
+                score = score,
+                fetchedAt = System.currentTimeMillis(),
+            )
+        }
+        return null
+    }
+}
+
+private fun encodeExternal(found: Map<String, ExternalInfo>, miss: Map<String, Long>): String {
+    val f = JSONObject()
+    found.entries.sortedByDescending { it.value.fetchedAt }.take(MAX_EXTERNAL).forEach { (k, v) ->
+        f.put(
+            k,
+            JSONObject().apply {
+                put("p", v.provider)
+                put("c", v.coverUrl ?: "")
+                put("g", JSONArray(v.genres))
+                put("r", v.region?.name ?: "")
+                put("t", JSONArray(v.titles))
+                put("s", (v.score ?: 0f).toDouble())
+                put("a", v.fetchedAt)
+            },
+        )
+    }
+    val m = JSONObject()
+    miss.entries.sortedByDescending { it.value }.take(MAX_EXTERNAL).forEach { (k, v) -> m.put(k, v) }
+    return JSONObject().put("f", f).put("m", m).toString()
+}
+
+private fun decodeExternal(json: String, found: MutableMap<String, ExternalInfo>, miss: MutableMap<String, Long>) {
+    if (json.isBlank()) return
+    try {
+        val root = JSONObject(json)
+        root.optJSONObject("f")?.let { f ->
+            f.keys().forEach { k ->
+                val o = f.getJSONObject(k)
+                found[k] = ExternalInfo(
+                    provider = o.optString("p"),
+                    coverUrl = o.str("c"),
+                    genres = o.optJSONArray("g").strings(),
+                    region = o.str("r")?.let { r -> runCatching { ComicRegion.valueOf(r) }.getOrNull() },
+                    titles = o.optJSONArray("t").strings(),
+                    score = o.optDouble("s", 0.0).toFloat().takeIf { it > 0f },
+                    fetchedAt = o.optLong("a"),
+                )
+            }
+        }
+        root.optJSONObject("m")?.let { m -> m.keys().forEach { k -> miss[k] = m.optLong(k) } }
+    } catch (e: Exception) {
+        // cache rusak: abaikan saja
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Filter dari sumber (genre/tipe langsung dari server sumber, jauh lebih cepat)
 // ---------------------------------------------------------------------------
+
+private fun decodeSnapshot(json: String): ConcurrentHashMap<Long, List<Long>> {
+    val out = ConcurrentHashMap<Long, List<Long>>()
+    if (json.isBlank()) return out
+    try {
+        val obj = JSONObject(json)
+        obj.keys().forEach { k ->
+            val a = obj.getJSONArray(k)
+            out[k.toLong()] = List(a.length()) { a.getLong(it) }
+        }
+    } catch (e: Exception) {
+        // snapshot rusak: abaikan saja
+    }
+    return out
+}
+
+private fun encodeSnapshot(map: Map<Long, List<Long>>): String {
+    val obj = JSONObject()
+    map.forEach { (id, ids) -> obj.put(id.toString(), JSONArray(ids)) }
+    return obj.toString()
+}
 
 private object SourceFilters {
 
@@ -692,6 +1050,9 @@ class HomeFeedViewModel(
     private val networkToLocalManga: NetworkToLocalManga,
     private val sourcePreferences: SourcePreferences,
     private val getLibraryManga: GetLibraryManga,
+    private val getManga: GetManga,
+    private val getCategories: GetCategories,
+    private val network: NetworkHelper,
     val libraryPreferences: LibraryPreferences,
     preferenceStore: PreferenceStore,
 ) : ViewModel() {
@@ -727,6 +1088,10 @@ class HomeFeedViewModel(
         val query: String = "",
         /** Komik favorit (pustaka), dipantau langsung dari database. */
         val library: List<LibraryManga> = emptyList(),
+        val categories: List<Category> = emptyList(),
+        /** Info dari AniList/Kitsu/MAL, kuncinya judul yang sudah dinormalisasi. */
+        val external: Map<String, ExternalInfo> = emptyMap(),
+        val libraryFilters: LibraryFilters = LibraryFilters(),
     ) {
         val selectedCount: Int get() = allSources.count { it.id.toString() !in excluded }
     }
@@ -734,6 +1099,18 @@ class HomeFeedViewModel(
     // Menyimpan sumber yang TIDAK dicentang, jadi sumber baru otomatis ikut tampil
     private val excludedPref = preferenceStore.getStringSet("home_feed_excluded_sources", emptySet())
     private val cachePref = preferenceStore.getString("home_feed_detail_cache_v2", "")
+    private val externalCachePref = preferenceStore.getString("home_feed_external_cache_v1", "")
+
+    /** Urutan Pustaka: read, updated, title, unread, added. */
+    val librarySort = preferenceStore.getString("home_library_sort", "read")
+
+    // Hasil terakhir tiap sumber (daftar id komik) supaya Beranda langsung terisi saat dibuka
+    private val snapshotPrefs = mapOf(
+        "popular" to preferenceStore.getString("home_feed_snapshot_popular", ""),
+        "latest" to preferenceStore.getString("home_feed_snapshot_latest", ""),
+    )
+    private val snapshots = ConcurrentHashMap<String, ConcurrentHashMap<Long, List<Long>>>()
+    private var snapshotSaveJob: Job? = null
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
@@ -746,12 +1123,18 @@ class HomeFeedViewModel(
     private val inFlight = ConcurrentHashMap.newKeySet<Long>()
     private val chapterWanted = ConcurrentHashMap.newKeySet<Long>()
     private val detailGate = Semaphore(DETAIL_CONCURRENCY)
+    private val externalMap = ConcurrentHashMap<String, ExternalInfo>()
+    private val externalMiss = ConcurrentHashMap<String, Long>()
+    private val externalInFlight = ConcurrentHashMap.newKeySet<String>()
+    private val externalGate = Semaphore(3)
 
     init {
         // Pantau daftar sumber: ekstensi yang baru dipasang langsung ikut tampil
         viewModelScope.launch(Dispatchers.IO) {
             detailMap.putAll(decodeCache(cachePref.get()))
-            _state.update { it.copy(details = detailMap.toMap()) }
+            decodeExternal(externalCachePref.get(), externalMap, externalMiss)
+            snapshotPrefs.forEach { (mode, pref) -> snapshots[mode] = decodeSnapshot(pref.get()) }
+            _state.update { it.copy(details = detailMap.toMap(), external = externalMap.toMap()) }
 
             var first = true
             sourceManager.sources.collect { list ->
@@ -772,6 +1155,9 @@ class HomeFeedViewModel(
         // Pustaka (komik favorit) dipantau langsung, supaya selalu terbaru
         viewModelScope.launch(Dispatchers.IO) {
             getLibraryManga.subscribe().collect { list -> _state.update { it.copy(library = list) } }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            getCategories.subscribe().collect { list -> _state.update { it.copy(categories = list) } }
         }
         // Pengaturan berubah di layar Pengaturan: muat ulang / susun ulang daftar
         viewModelScope.launch {
@@ -798,14 +1184,19 @@ class HomeFeedViewModel(
         detailMap.clear()
         inFlight.clear()
         chapterWanted.clear()
+        externalMap.clear()
+        externalMiss.clear()
         cachePref.set("")
-        _state.update { it.copy(details = emptyMap(), detailFailed = emptySet()) }
+        externalCachePref.set("")
+        _state.update { it.copy(details = emptyMap(), detailFailed = emptySet(), external = emptyMap()) }
         reload()
     }
 
     override fun onCleared() {
         super.onCleared()
         cachePref.set(encodeCache(detailMap.toMap()))
+        externalCachePref.set(encodeExternal(externalMap.toMap(), externalMiss.toMap()))
+        snapshotPrefs.forEach { (mode, pref) -> snapshots[mode]?.let { pref.set(encodeSnapshot(it)) } }
     }
 
     private fun loadGenreCatalog(sources: List<CatalogueSource>) {
@@ -837,6 +1228,10 @@ class HomeFeedViewModel(
         if (q == _state.value.query) return
         _state.update { it.copy(query = q) }
         reload()
+    }
+
+    fun setLibraryFilters(filters: LibraryFilters) {
+        _state.update { it.copy(libraryFilters = filters) }
     }
 
     fun setFilters(filters: HomeFilters) {
@@ -887,26 +1282,38 @@ class HomeFeedViewModel(
         _state.update { it.copy(loading = true) }
         val filters = _state.value.filters
         val query = _state.value.query
-        val latest = libraryPreferences.homeListType.get() == "latest"
+        val mode = libraryPreferences.homeListType.get()
+        val latest = mode == "latest"
         val limit = libraryPreferences.homeItemsPerSource.get()
+        val plain = !filters.needsDetails && query.isEmpty()
         job = viewModelScope.launch(Dispatchers.IO) {
             coroutineScope {
+                // Tampilkan hasil terakhir dari database dulu (tanpa internet), lalu segarkan dari sumber
+                if (page == 1 && plain) launch { applySnapshot(mode, targets) }
                 targets.map { src ->
                     async {
                         try {
                             val serverFilters = if (filters.needsDetails) SourceFilters.build(src, filters) else null
-                            val result = when {
-                                query.isNotEmpty() -> src.getSearchManga(page, query, serverFilters ?: src.getFilterList())
-                                serverFilters != null -> src.getSearchManga(page, "", serverFilters)
-                                latest && src.supportsLatest -> src.getLatestUpdates(page)
-                                else -> src.getPopularManga(page)
+                            val result = withTimeout(SOURCE_TIMEOUT_MS) {
+                                when {
+                                    query.isNotEmpty() -> src.getSearchManga(page, query, serverFilters ?: src.getFilterList())
+                                    serverFilters != null -> src.getSearchManga(page, "", serverFilters)
+                                    latest && src.supportsLatest -> src.getLatestUpdates(page)
+                                    else -> src.getPopularManga(page)
+                                }
                             }
                             // Satu transaksi database untuk semua komik sumber ini
                             val mangas = networkToLocalManga(
                                 result.mangas.take(limit).map { it.toDomainManga(src.id) },
                             )
+                            if (page == 1 && plain) rememberSnapshot(mode, src.id, mangas.map { it.id })
                             _state.update { s ->
-                                val merged = (s.results[src.id].orEmpty() + mangas).distinctBy { it.id }
+                                // Halaman pertama menggantikan hasil lama (snapshot); halaman berikutnya menambah
+                                val merged = if (page == 1) {
+                                    mangas.distinctBy { it.id }
+                                } else {
+                                    (s.results[src.id].orEmpty() + mangas).distinctBy { it.id }
+                                }
                                 s.copy(
                                     results = s.results + (src.id to merged),
                                     hasNext = if (result.hasNextPage) s.hasNext + src.id else s.hasNext - src.id,
@@ -917,6 +1324,8 @@ class HomeFeedViewModel(
                                     },
                                 ).regroup()
                             }
+                        } catch (e: TimeoutCancellationException) {
+                            _state.update { s -> s.copy(failed = s.failed + src.id, hasNext = s.hasNext - src.id) }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -926,6 +1335,34 @@ class HomeFeedViewModel(
                 }.awaitAll()
             }
             _state.update { it.copy(loading = false) }
+        }
+    }
+
+    /** Isi daftar dari hasil terakhir yang tersimpan, hanya untuk sumber yang belum punya hasil segar. */
+    private suspend fun applySnapshot(mode: String, targets: List<CatalogueSource>) {
+        val snap = snapshots[mode] ?: return
+        val loaded = HashMap<Long, List<Manga>>()
+        for (src in targets) {
+            val ids = snap[src.id] ?: continue
+            val mangas = coroutineScope { ids.map { id -> async { getManga.await(id) } }.awaitAll() }
+                .filterNotNull()
+                .filter { it.source == src.id }
+            if (mangas.isNotEmpty()) loaded[src.id] = mangas
+        }
+        if (loaded.isEmpty()) return
+        _state.update { s ->
+            val add = loaded.filterKeys { it !in s.results }
+            if (add.isEmpty()) s else s.copy(results = s.results + add).regroup()
+        }
+    }
+
+    private fun rememberSnapshot(mode: String, sourceId: Long, ids: List<Long>) {
+        if (mode != "popular" && mode != "latest") return
+        snapshots.getOrPut(mode) { ConcurrentHashMap() }[sourceId] = ids
+        if (snapshotSaveJob?.isActive == true) return
+        snapshotSaveJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(2_000)
+            snapshotPrefs.forEach { (m, pref) -> snapshots[m]?.let { pref.set(encodeSnapshot(it)) } }
         }
     }
 
@@ -1042,11 +1479,46 @@ class HomeFeedViewModel(
     }
 
     /** Terbitkan hasil ke layar tiap 300 ms, bukan satu per satu, supaya daftar tidak patah-patah. */
+    /**
+     * Cari info dan sampul komik ini di AniList, Kitsu, atau MyAnimeList. Dipanggil saat kartu terlihat.
+     * Hasilnya disimpan lama; kalau tidak ketemu, komik tetap memakai data dari sumbernya.
+     */
+    fun ensureExternal(group: Group) {
+        if (!libraryPreferences.homeExternalInfo.get() && !libraryPreferences.homeExternalCover.get()) return
+        val key = normalizeTitle(group.title)
+        val now = System.currentTimeMillis()
+        externalMap[key]?.let { if (now - it.fetchedAt < EXTERNAL_TTL) return }
+        externalMiss[key]?.let { if (now - it < EXTERNAL_MISS_TTL) return }
+        if (!externalInFlight.add(key)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                externalGate.withPermit {
+                    val titles = ArrayList<String>()
+                    group.entries.forEach { titles += it.manga.title }
+                    val aliases = group.entries.flatMap { e -> detailMap[e.manga.id]?.aliases.orEmpty() }
+                    titles += aliases
+                    // Pertama pakai judul komik, lalu judul asli (Hangul/Kana/Han) kalau ada
+                    val queries = listOf(group.title) + listOfNotNull(aliases.firstOrNull { scriptOf(it) != TitleScript.LATIN })
+                    val info = ExternalLookup.find(network.client, queries, titles.distinct())
+                    if (info != null) {
+                        externalMap[key] = info
+                        externalMiss.remove(key)
+                    } else {
+                        externalMiss[key] = System.currentTimeMillis()
+                    }
+                    scheduleFlush()
+                }
+            } finally {
+                externalInFlight.remove(key)
+            }
+        }
+    }
+
     private fun scheduleFlush() {
         if (flushJob?.isActive == true) return
         flushJob = viewModelScope.launch(Dispatchers.Default) {
             delay(300)
-            _state.update { it.copy(details = detailMap.toMap()) }
+            _state.update { it.copy(details = detailMap.toMap(), external = externalMap.toMap()) }
             scheduleSave()
         }
     }
@@ -1056,6 +1528,7 @@ class HomeFeedViewModel(
         saveJob = viewModelScope.launch(Dispatchers.IO) {
             delay(4_000)
             cachePref.set(encodeCache(detailMap.toMap()))
+            externalCachePref.set(encodeExternal(externalMap.toMap(), externalMiss.toMap()))
         }
     }
 
@@ -1091,8 +1564,10 @@ private data class GroupView(
     val region: ComicRegion?,
     val genres: List<String>,
     val chapter: String?,
-    /** Waktu update chapter terbaru (0 = belum diketahui), dipakai untuk urutan "Terbaru". */
+    /** Waktu update chapter terbaru (0 = belum diketahui), dipakai untuk judul bagian waktu. */
     val latestAt: Long,
+    /** Kunci urutan "Terbaru": waktu asli kalau diketahui, kalau belum, perkiraan dari urutan di sumbernya. */
+    val sortAt: Long,
     val loaded: Boolean,
     val pending: Boolean,
     val chapterPending: Boolean,
@@ -1100,10 +1575,37 @@ private data class GroupView(
     val langs: List<String>,
     val searchTitles: List<String>,
     val nativeTitles: List<String>,
+    /** Skor 0-10 dari situs info, null kalau tidak ada. */
+    val score: Float?,
+    /** Sampul dari situs info (kualitas tinggi), null kalau tidak ketemu: pakai sampul sumber. */
+    val coverUrl: String?,
 )
 
-private fun HomeFeedViewModel.State.views(merge: Boolean, titleLang: String): List<GroupView> {
-    val source = if (merge) mergeByAliases(groups, details) else groups
+private fun HomeFeedViewModel.State.views(
+    merge: Boolean,
+    titleLang: String,
+    latestMode: Boolean = false,
+    useExtInfo: Boolean = false,
+    useExtCover: Boolean = false,
+): List<GroupView> {
+    val source = if (merge) mergeByAliases(groups, details, if (useExtInfo) external else emptyMap()) else groups
+    // Daftar tiap sumber sudah urut dari yang terbaru. Komik yang waktunya belum diketahui dianggap
+    // sedikit lebih lama dari komik di atasnya, jadi urutan gabungan sudah masuk akal sebelum semua
+    // chapter selesai diambil dan terus membaik saat datanya masuk.
+    val now = System.currentTimeMillis()
+    val estimated = HashMap<Long, Long>()
+    if (latestMode) {
+        results.values.forEach { list ->
+            var prev = now
+            list.forEach { m ->
+                val d = details[m.id]
+                val known = if (d != null && d.chapterAt > 0L && d.uploadedAt > 0L) minOf(d.uploadedAt, now) else 0L
+                val e = if (known > 0L) known else prev - 1
+                prev = e
+                estimated[m.id] = e
+            }
+        }
+    }
     return source.map { group ->
         val infos = group.entries.mapNotNull { details[it.manga.id] }
         val best = infos
@@ -1114,21 +1616,27 @@ private fun HomeFeedViewModel.State.views(merge: Boolean, titleLang: String): Li
             if (ago != null) "${b.chapterLabel} · $ago" else b.chapterLabel
         }
         val anyAlive = group.entries.any { it.manga.id !in detailFailed }
-        val title = pickTitle(group, details, titleLang)
+        val ext = if (useExtInfo || useExtCover) external[normalizeTitle(group.title)] else null
+        val extInfo = if (useExtInfo) ext else null
+        val title = pickTitle(group, details, titleLang, extInfo?.titles.orEmpty())
+        val latestAt = infos.filter { it.chapterAt > 0L }.maxOfOrNull { it.uploadedAt } ?: 0L
         GroupView(
             group = group,
             title = title,
-            region = infos.firstNotNullOfOrNull { it.region },
-            genres = infos.flatMap { it.genres }.distinct(),
+            region = extInfo?.region ?: infos.firstNotNullOfOrNull { it.region },
+            genres = extInfo?.genres?.takeIf { it.isNotEmpty() } ?: infos.flatMap { it.genres }.distinct(),
             chapter = chapter,
-            latestAt = infos.filter { it.chapterAt > 0L }.maxOfOrNull { it.uploadedAt } ?: 0L,
-            loaded = infos.isNotEmpty(),
-            pending = infos.isEmpty() && anyAlive,
+            latestAt = latestAt,
+            sortAt = if (latestMode) group.entries.maxOfOrNull { estimated[it.manga.id] ?: 0L } ?: 0L else latestAt,
+            loaded = infos.isNotEmpty() || extInfo != null,
+            pending = infos.isEmpty() && extInfo == null && anyAlive,
             chapterPending = infos.none { it.chapterAt > 0L } && anyAlive,
             serverOk = group.entries.any { it.source.id in serverSources },
             langs = group.entries.map { it.source.lang }.distinct(),
             searchTitles = group.entries.map { it.manga.title } + title,
-            nativeTitles = infos.flatMap { it.aliases },
+            nativeTitles = infos.flatMap { it.aliases } + extInfo?.titles.orEmpty(),
+            score = extInfo?.score,
+            coverUrl = if (useExtCover) ext?.coverUrl else null,
         )
     }
 }
@@ -1137,9 +1645,48 @@ private val AdultGenres = setOf("dewasa", "ecchi", "hentai", "smut", "seksual", 
 
 private fun GroupView.isAdult(): Boolean = genres.any { it.lowercase() in AdultGenres }
 
+/** Baris di daftar: judul bagian waktu (khusus mode Terbaru) atau kartu komik. */
+private sealed interface FeedRow {
+    class Header(val bucket: Int) : FeedRow
+    class Card(val view: GroupView) : FeedRow
+}
+
+/** Kelompok waktu update: 0 baru saja, 1 hari ini, 2 kemarin, 3 minggu ini, 4 lebih lama, 5 belum diketahui. */
+private fun latestBucket(at: Long, now: Long, startToday: Long): Int = when {
+    at <= 0L -> 5
+    now - at < 3_600_000L -> 0
+    at >= startToday -> 1
+    at >= startToday - 86_400_000L -> 2
+    now - at < 7 * 86_400_000L -> 3
+    else -> 4
+}
+
+private fun buildLatestRows(list: List<GroupView>, now: Long): List<FeedRow> {
+    val startToday = Calendar.getInstance().apply {
+        timeInMillis = now
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+    val rows = ArrayList<FeedRow>(list.size + 6)
+    var last = -1
+    for (view in list) {
+        // Komik yang waktunya belum diketahui ikut bagian di atasnya, tanpa judul sendiri
+        val bucket = if (view.latestAt > 0L) latestBucket(view.latestAt, now, startToday) else last
+        if (bucket >= 0 && bucket != last) {
+            rows += FeedRow.Header(bucket)
+            last = bucket
+        }
+        rows += FeedRow.Card(view)
+    }
+    return rows
+}
+
 /** Hasil akhir yang ditampilkan, dihitung di thread latar supaya gulir tetap mulus. */
 private class Presented(
     val shown: List<GroupView>,
+    val rows: List<FeedRow>,
     val waiting: Int,
     val sortWaiting: Int,
 )
@@ -1190,17 +1737,27 @@ private fun coverModel(manga: Manga, hd: Boolean): Any {
 }
 
 @Composable
-private fun HdCover(manga: Manga, hd: Boolean, modifier: Modifier = Modifier, contentDescription: String) {
+private fun HdCover(
+    manga: Manga,
+    hd: Boolean,
+    modifier: Modifier = Modifier,
+    contentDescription: String,
+    externalUrl: String? = null,
+) {
     val base = remember(manga.id, manga.thumbnailUrl) { manga.asMangaCover() }
     val canHd = hd && remember(base.url) { hdCoverUrl(base.url) } != null
     var useHd by remember(base.url, hd) { mutableStateOf(canHd) }
+    var useExternal by remember(externalUrl) { mutableStateOf(externalUrl != null) }
     AsyncImage(
-        model = coverModel(manga, useHd),
+        model = if (useExternal && externalUrl != null) externalUrl else coverModel(manga, useHd),
         placeholder = ColorPainter(Color(0x1F888888)),
         error = rememberResourceBitmapPainter(id = R.drawable.cover_error),
         onError = {
-            // Alamat HD gagal: ingat situsnya dan kembali ke sampul biasa
-            if (useHd) {
+            if (useExternal) {
+                // Sampul situs info gagal dimuat: kembali ke sampul dari sumber
+                useExternal = false
+            } else if (useHd) {
+                // Alamat HD gagal: ingat situsnya dan kembali ke sampul biasa
                 base.url?.let { u -> hdFailuresByHost.merge(hostOf(u), 1) { a, b -> a + b } }
                 useHd = false
             }
@@ -1208,16 +1765,16 @@ private fun HdCover(manga: Manga, hd: Boolean, modifier: Modifier = Modifier, co
         contentDescription = contentDescription,
         modifier = modifier
             .aspectRatio(2f / 3f)
-            .clip(MaterialTheme.shapes.extraSmall),
+            .clip(RoundedCornerShape(12.dp)),
         contentScale = ContentScale.Crop,
     )
 }
 
 /** Unduh sampul lebih dulu ke cache disk (tanpa memori) untuk komik yang sebentar lagi terlihat. */
-private fun prefetchCover(context: Context, manga: Manga, hd: Boolean) {
+private fun prefetchCover(context: Context, manga: Manga, hd: Boolean, externalUrl: String? = null) {
     context.imageLoader.enqueue(
         ImageRequest.Builder(context)
-            .data(coverModel(manga, hd))
+            .data(externalUrl ?: coverModel(manga, hd))
             .size(coil3.size.Size(300, 450))
             .memoryCachePolicy(CachePolicy.DISABLED)
             .build(),
@@ -1227,117 +1784,464 @@ private fun prefetchCover(context: Context, manga: Manga, hd: Boolean) {
 private const val MAX_AUTO_PAGES = 12
 private const val PREFETCH_AHEAD = 10
 
+// ---------------------------------------------------------------------------
+// Tampilan bersih: pilihan mode, kartu komik, Pustaka
+// ---------------------------------------------------------------------------
+
 @Composable
-private fun ListTypeToggle(current: String, onChange: (String) -> Unit) {
-    val options = listOf("popular" to homeText("Populer", "Popular"), "latest" to homeText("Terbaru", "Latest"))
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(50))
-            .background(MaterialTheme.colorScheme.surfaceVariant),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        options.forEach { (key, label) ->
-            val selected = current == key
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
-                    .clickable { onChange(key) }
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-            )
+private fun ModeBar(current: String, loading: Boolean, onChange: (String) -> Unit) {
+    val modes = listOf(
+        "popular" to homeText("Populer", "Popular"),
+        "latest" to homeText("Terbaru", "Latest"),
+        "library" to homeText("Pustaka", "Library"),
+    )
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            modes.forEach { (key, label) ->
+                FilterChip(
+                    selected = current == key,
+                    onClick = { onChange(key) },
+                    label = { Text(label) },
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp),
+        ) {
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
     }
 }
 
-/** Pustaka: komik favorit, diurutkan dari yang terakhir dibaca. Dicari langsung saat mengetik. */
+@Composable
+private fun CoverPill(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = Color.White,
+        maxLines = 1,
+        modifier = modifier
+            .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(50))
+            .padding(horizontal = 7.dp, vertical = 2.dp),
+    )
+}
+
+@Composable
+private fun ComicCard(
+    view: GroupView,
+    hdCovers: Boolean,
+    showChapter: Boolean,
+    showGenres: Boolean,
+    showFlag: Boolean,
+    showLang: Boolean,
+    markLibrary: Boolean,
+    onClick: () -> Unit,
+) {
+    val group = view.group
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Box {
+            HdCover(
+                manga = group.cover,
+                hd = hdCovers,
+                modifier = Modifier.fillMaxWidth(),
+                contentDescription = view.title,
+                externalUrl = view.coverUrl,
+            )
+            if (group.entries.size > 1) {
+                CoverPill(
+                    text = homeText("${group.entries.size} sumber", "${group.entries.size} sources"),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp),
+                )
+            }
+            // Penanda: sudah ada di pustaka
+            if (markLibrary && group.entries.any { it.manga.favorite }) {
+                Icon(
+                    imageVector = MaterialSymbols.Rounded.Bookmark,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(20.dp)
+                        .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(5.dp))
+                        .padding(2.dp),
+                )
+            }
+            // Bendera asal komik (datar, tanpa latar)
+            view.region?.takeIf { showFlag }?.let { region ->
+                FlagBadge(
+                    region = region,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp),
+                )
+            }
+        }
+        Column(modifier = Modifier.padding(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 2.dp)) {
+            Text(
+                text = view.title,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2,
+                minLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val lang = if (showLang) view.langs.joinToString("/") { shortLang(it) } else null
+            val chapterText = when {
+                !showChapter -> null
+                view.chapter != null -> view.chapter
+                view.chapterPending -> "..."
+                else -> null
+            }
+            val scoreText = view.score?.let { "★ " + "%.1f".format(it) }
+            val info = listOfNotNull(scoreText, lang, chapterText).joinToString(" · ")
+            if (info.isNotEmpty()) {
+                Text(
+                    text = info,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (showGenres && view.genres.isNotEmpty()) {
+                Text(
+                    text = view.genres.take(2).joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(bucket: Int) {
+    val label = when (bucket) {
+        0 -> homeText("Baru saja", "Just now")
+        1 -> homeText("Hari ini", "Today")
+        2 -> homeText("Kemarin", "Yesterday")
+        3 -> homeText("Minggu ini", "This week")
+        4 -> homeText("Lebih lama", "Older")
+        else -> homeText("Menunggu info update...", "Checking updates...")
+    }
+    Text(
+        text = label,
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(start = 2.dp, top = 8.dp),
+    )
+}
+
+private val LibrarySorts = listOf("read", "updated", "title", "unread", "added")
+
+@Composable
+private fun sortLabel(key: String): String = when (key) {
+    "updated" -> homeText("Update terbaru", "Latest update")
+    "title" -> homeText("Judul A-Z", "Title A-Z")
+    "unread" -> homeText("Belum dibaca terbanyak", "Most unread")
+    "added" -> homeText("Terakhir ditambahkan", "Recently added")
+    else -> homeText("Terakhir dibaca", "Last read")
+}
+
+/** Pustaka: komik favorit. Urutan, kategori, genre, dan "belum dibaca" bisa diatur lewat tombol filter. */
 @Composable
 private fun LibraryGrid(
     items: List<LibraryManga>,
     query: String,
+    sort: String,
+    filters: LibraryFilters,
     columns: Int,
-    contentPadding: PaddingValues,
+    bottomPadding: Dp,
+    showFlag: Boolean,
     onOpen: (Long) -> Unit,
 ) {
-    val shown = remember(items, query) {
+    val genreSets = remember(items) { items.associate { it.id to cleanGenres(it.manga.genre.orEmpty()).toSet() } }
+    val shown = remember(items, query, sort, filters, genreSets) {
         val q = foldForSearch(query).trim()
-        items
-            .filter { q.isEmpty() || foldForSearch(it.manga.title).contains(q) }
-            .sortedWith(compareByDescending<LibraryManga> { it.lastRead }.thenBy { it.manga.title.lowercase() })
+        val cat = filters.category
+        val filtered = items.filter { lm ->
+            val categoryOk = when {
+                cat == null -> true
+                cat == Category.UNCATEGORIZED_ID -> lm.categories.isEmpty() || Category.UNCATEGORIZED_ID in lm.categories
+                else -> cat in lm.categories
+            }
+            categoryOk &&
+                (q.isEmpty() || foldForSearch(lm.manga.title).contains(q)) &&
+                (!filters.unreadOnly || lm.unreadCount > 0) &&
+                (filters.genres.isEmpty() || genreSets[lm.id].orEmpty().containsAll(filters.genres))
+        }
+        when (sort) {
+            "updated" -> filtered.sortedByDescending { it.latestUpload?.toEpochMilliseconds() ?: 0L }
+            "title" -> filtered.sortedBy { it.manga.title.lowercase() }
+            "unread" -> filtered.sortedByDescending { it.unreadCount }
+            "added" -> filtered.sortedByDescending { it.manga.favoriteAt?.toEpochMilliseconds() ?: 0L }
+            else -> filtered.sortedWith(
+                compareByDescending<LibraryManga> { it.lastRead?.toEpochMilliseconds() ?: 0L }
+                    .thenBy { it.manga.title.lowercase() },
+            )
+        }
     }
-    if (shown.isEmpty()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(contentPadding)
-                .padding(24.dp),
-            contentAlignment = Alignment.Center,
-        ) {
+
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = bottomPadding),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        item(key = "summary", span = { GridItemSpan(maxLineSpan) }) {
             Text(
                 text = if (items.isEmpty()) {
                     homeText(
                         "Pustaka masih kosong. Simpan komik lewat halaman detailnya.",
                         "Your library is empty. Save comics from their detail page.",
                     )
-                } else {
+                } else if (shown.isEmpty()) {
                     homeText("Tidak ada komik pustaka yang cocok.", "No library comics match.")
+                } else {
+                    homeText(
+                        "${shown.size} komik · ${sortLabel(sort)}",
+                        "${shown.size} comics · ${sortLabel(sort)}",
+                    )
                 },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 2.dp, top = 4.dp),
             )
         }
-        return
-    }
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(columns),
-        contentPadding = PaddingValues(
-            start = 8.dp,
-            end = 8.dp,
-            top = contentPadding.calculateTopPadding() + 8.dp,
-            bottom = contentPadding.calculateBottomPadding() + 8.dp,
-        ),
-    ) {
-        items(shown, key = { it.id }, contentType = { "library" }) { item ->
+        items(shown, key = { it.id }, contentType = { "library" }) { lm ->
+            val region = remember(lm.manga.genre) { detectRegion(lm.manga.genre.orEmpty()) }
             Column(
                 modifier = Modifier
-                    .padding(4.dp)
-                    .clickable { onOpen(item.id) },
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onOpen(lm.id) },
             ) {
                 Box {
+                    // Sampul pustaka sudah tersimpan di HP, jadi tidak perlu alamat HD
                     HdCover(
-                        manga = item.manga,
+                        manga = lm.manga,
                         hd = false,
                         modifier = Modifier.fillMaxWidth(),
-                        contentDescription = item.manga.title,
+                        contentDescription = lm.manga.title,
                     )
-                    if (item.unreadCount > 0) {
-                        Text(
-                            text = "${item.unreadCount}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimary,
+                    if (lm.unreadCount > 0) {
+                        CoverPill(
+                            text = "${lm.unreadCount}",
                             modifier = Modifier
                                 .align(Alignment.TopStart)
-                                .padding(6.dp)
-                                .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(4.dp))
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                .padding(6.dp),
+                        )
+                    }
+                    region?.takeIf { showFlag }?.let {
+                        FlagBadge(
+                            region = it,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(6.dp),
                         )
                     }
                 }
-                Text(
-                    text = item.manga.title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 6.dp),
-                )
-                if (item.totalChapters > 0) {
+                Column(modifier = Modifier.padding(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 2.dp)) {
                     Text(
-                        text = "${item.readCount}/${item.totalChapters} chapter",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        text = lm.manga.title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        minLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    val info = listOfNotNull(
+                        lm.totalChapters.takeIf { it > 0L }?.let { "${lm.readCount}/$it" },
+                        lm.latestUpload?.toEpochMilliseconds()?.let { timeAgo(it) },
+                    ).joinToString(" · ")
+                    if (info.isNotEmpty()) {
+                        Text(
+                            text = info,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryFilterScreen(
+    sort: String,
+    filters: LibraryFilters,
+    categories: List<Category>,
+    genreCounts: Map<String, Int>,
+    onDismiss: () -> Unit,
+    onApply: (String, LibraryFilters) -> Unit,
+) {
+    var pickedSort by remember { mutableStateOf(sort) }
+    var category by remember { mutableStateOf(filters.category) }
+    var unreadOnly by remember { mutableStateOf(filters.unreadOnly) }
+    var picked by remember { mutableStateOf(filters.genres) }
+    var query by remember { mutableStateOf("") }
+
+    val userCategories = remember(categories) { categories.filter { !it.isSystemCategory }.sortedBy { it.order } }
+    val genres = remember(genreCounts, picked) {
+        (genreCounts.keys + picked).distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
+    }
+    val visibleGenres = genres.filter { query.isBlank() || it.contains(query.trim(), ignoreCase = true) }
+    val count = (if (category != null) 1 else 0) + (if (unreadOnly) 1 else 0) + picked.size
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = homeText("Urutkan dan filter pustaka", "Sort and filter library"),
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = {
+                            pickedSort = "read"
+                            category = null
+                            unreadOnly = false
+                            picked = emptySet()
+                        },
+                    ) { Text("Reset") }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
+                ) {
+                    SectionTitle(homeText("Urutkan", "Sort by"))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        LibrarySorts.forEach { key ->
+                            FilterChip(
+                                selected = pickedSort == key,
+                                onClick = { pickedSort = key },
+                                label = { Text(sortLabel(key)) },
+                            )
+                        }
+                    }
+
+                    SectionTitle(homeText("Status baca", "Reading status"))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = unreadOnly,
+                            onClick = { unreadOnly = !unreadOnly },
+                            label = { Text(homeText("Hanya yang belum dibaca", "Unread only")) },
+                        )
+                    }
+
+                    if (userCategories.isNotEmpty()) {
+                        SectionTitle(homeText("Kategori", "Category"))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            FilterChip(
+                                selected = category == null,
+                                onClick = { category = null },
+                                label = { Text(homeText("Semua", "All")) },
+                            )
+                            userCategories.forEach { c ->
+                                FilterChip(
+                                    selected = category == c.id,
+                                    onClick = { category = if (category == c.id) null else c.id },
+                                    label = { Text(c.name) },
+                                )
+                            }
+                            FilterChip(
+                                selected = category == Category.UNCATEGORIZED_ID,
+                                onClick = {
+                                    category = if (category == Category.UNCATEGORIZED_ID) null else Category.UNCATEGORIZED_ID
+                                },
+                                label = { Text(homeText("Tanpa kategori", "Uncategorized")) },
+                            )
+                        }
+                    }
+
+                    SectionTitle(
+                        if (picked.isEmpty()) "Genre" else homeText("Genre (${picked.size} dipilih)", "Genre (${picked.size} selected)"),
+                    )
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        label = { Text(homeText("Cari genre", "Search genre")) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        visibleGenres.forEach { genre ->
+                            val n = genreCounts[genre]
+                            FilterChip(
+                                selected = genre in picked,
+                                onClick = { picked = if (genre in picked) picked - genre else picked + genre },
+                                label = { Text(if (n != null) "$genre ($n)" else genre) },
+                            )
+                        }
+                    }
+                    if (visibleGenres.isEmpty()) {
+                        Text(
+                            homeText(
+                                "Belum ada genre. Genre muncul setelah komik pustakamu pernah dibuka.",
+                                "No genres yet. Genres appear once your library comics have been opened.",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text(homeText("Batal", "Cancel")) }
+                    Button(
+                        onClick = { onApply(pickedSort, LibraryFilters(category, picked, unreadOnly)) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            if (count > 0) homeText("Terapkan ($count)", "Apply ($count)") else homeText("Terapkan", "Apply"),
+                        )
+                    }
                 }
             }
         }
@@ -1469,24 +2373,36 @@ fun HomeFeedContent() {
     val hdCovers by prefs.homeHdCovers.collectAsState()
     val hideAdult by prefs.homeHideAdult.collectAsState()
     val markLibrary by prefs.homeMarkLibrary.collectAsState()
+    val useExtInfo by prefs.homeExternalInfo.collectAsState()
+    val useExtCover by prefs.homeExternalCover.collectAsState()
     val libraryMode = listType == "library"
+    val latestWindowHours by prefs.homeLatestWindowHours.collectAsState()
+    val librarySort by viewModel.librarySort.collectAsState()
 
     // null = kotak pencarian tertutup; tetap terbuka kalau tab dibuka lagi saat sedang mencari
     var searchText by remember { mutableStateOf<String?>(state.query.ifEmpty { null }) }
     var pickerOpen by remember { mutableStateOf(false) }
     var filterOpen by remember { mutableStateOf(false) }
+    var libraryFilterOpen by remember { mutableStateOf(false) }
     var chosenGroup by remember { mutableStateOf<HomeFeedViewModel.Group?>(null) }
 
     val filters = state.filters
     val sortByLatest = listType == "latest" && state.query.isEmpty()
     val presented by produceState(
-        Presented(emptyList(), 0, 0),
-        state, mergeDup, titleLang, hideAdult, sortByLatest, libraryMode,
+        Presented(emptyList(), emptyList(), 0, 0),
+        state, mergeDup, titleLang, hideAdult, sortByLatest, libraryMode, latestWindowHours, useExtInfo, useExtCover,
     ) {
+        // Banyak perubahan beruntun (hasil sumber, info komik) digabung jadi satu kali hitung
+        if (value.shown.isNotEmpty()) delay(if (sortByLatest) 250L else 80L)
         value = withContext(Dispatchers.Default) {
-            if (libraryMode) return@withContext Presented(emptyList(), 0, 0)
-            val views = state.views(mergeDup, titleLang)
-            val base = views.filter { it.matches(filters) && !(hideAdult && it.isAdult()) }
+            if (libraryMode) return@withContext Presented(emptyList(), emptyList(), 0, 0)
+            val views = state.views(mergeDup, titleLang, sortByLatest, useExtInfo, useExtCover)
+            val now = System.currentTimeMillis()
+            val maxAge = if (sortByLatest && latestWindowHours > 0) latestWindowHours * 3_600_000L else 0L
+            val base = views.filter { v ->
+                v.matches(filters) && !(hideAdult && v.isAdult()) &&
+                    (maxAge == 0L || v.latestAt == 0L || now - v.latestAt <= maxAge)
+            }
             val list = when {
                 // Pencarian: hanya yang judulnya cocok, yang paling relevan di atas
                 state.query.isNotEmpty() -> base
@@ -1494,19 +2410,26 @@ fun HomeFeedContent() {
                     .sortedBy { it.second }
                     .map { it.first }
                 // Terbaru: update chapter paling baru di atas (2 menit di atas 20 menit, di atas 1 jam)
-                sortByLatest -> base.sortedByDescending { it.latestAt }
+                sortByLatest -> base.sortedByDescending { it.sortAt }
                 else -> base
             }
             Presented(
                 shown = list,
+                rows = if (sortByLatest) buildLatestRows(list, now) else list.map { FeedRow.Card(it) },
                 waiting = if (filters.needsDetails) views.count { !it.serverOk && !it.loaded && it.pending } else 0,
-                sortWaiting = if (sortByLatest) views.count { it.latestAt == 0L && it.chapterPending } else 0,
+                sortWaiting = if (sortByLatest) list.take(30).count { it.latestAt == 0L && it.chapterPending } else 0,
             )
         }
     }
     val shown = presented.shown
+    val rows = presented.rows
     val waiting = presented.waiting
     val sortWaiting = presented.sortWaiting
+    val statusText = when {
+        waiting > 0 -> "Memeriksa genre dan asal komik... ($waiting lagi)"
+        sortWaiting > 0 -> "Mengurutkan dari update terbaru... ($sortWaiting lagi)"
+        else -> null
+    }
 
     // Filter aktif: untuk komik yang tidak disaring server sumber, ambil genre/asalnya saja
     // (tanpa daftar chapter, jadi dua kali lebih ringan) dan secara paralel.
@@ -1531,7 +2454,7 @@ fun HomeFeedContent() {
         }.distinctUntilChanged().collect { last ->
             val from = (last + 1).coerceAtLeast(0)
             shown.subList(from.coerceAtMost(shown.size), (from + PREFETCH_AHEAD).coerceAtMost(shown.size))
-                .forEach { prefetchCover(context, it.group.cover, hdCovers) }
+                .forEach { prefetchCover(context, it.group.cover, hdCovers, it.coverUrl) }
             if (!state.loading && waiting == 0 && state.hasNext.isNotEmpty() &&
                 state.page < MAX_AUTO_PAGES && last >= shown.size - loadAhead
             ) {
@@ -1546,12 +2469,21 @@ fun HomeFeedContent() {
     val windowBucket = (lastVisible + 1) / 12
     LaunchedEffect(state.groups.size, mergeDup, sortByLatest, windowBucket, libraryMode) {
         if (libraryMode) return@LaunchedEffect
-        val window = maxOf(60, (windowBucket + 1) * 12 + 48)
-        val entries = state.groups.take(window).flatMap { it.entries }
         if (sortByLatest) {
+            // Daftar tiap sumber sudah urut terbaru: cukup ambil chapter beberapa komik teratas dari
+            // tiap sumber (selang-seling, yang paling atas lebih dulu), sisanya diperkirakan.
+            val perSource = 10 + windowBucket * 4
+            val entries = ArrayList<HomeFeedViewModel.Entry>()
+            for (i in 0 until perSource) {
+                for (src in state.allSources) {
+                    val manga = state.results[src.id]?.getOrNull(i) ?: continue
+                    entries += HomeFeedViewModel.Entry(src, manga)
+                }
+            }
             viewModel.ensureDetails(entries, withChapters = true)
         } else if (mergeDup) {
-            viewModel.ensureDetails(entries, withChapters = false)
+            val window = maxOf(60, (windowBucket + 1) * 12 + 48)
+            viewModel.ensureDetails(state.groups.take(window).flatMap { it.entries }, withChapters = false)
         }
     }
 
@@ -1571,29 +2503,20 @@ fun HomeFeedContent() {
                 },
                 onSearch = { viewModel.setQuery(it) },
                 actions = {
-                    ListTypeToggle(
-                        current = listType,
-                        onChange = { prefs.homeListType.set(it) },
-                    )
-                    IconButton(onClick = { prefs.homeListType.set(if (libraryMode) "popular" else "library") }) {
-                        Icon(
-                            imageVector = MaterialSymbols.Rounded.CollectionsBookmark,
-                            contentDescription = homeText("Pustaka", "Library"),
-                            tint = if (libraryMode) MaterialTheme.colorScheme.primary else LocalContentColor.current,
-                        )
-                    }
-                    if (!libraryMode) IconButton(onClick = { pickerOpen = true }) {
-                        BadgedBox(
-                            badge = {
-                                if (state.selectedCount < state.allSources.size) {
-                                    Badge { Text("${state.selectedCount}") }
-                                }
-                            },
-                        ) {
-                            Icon(
-                                imageVector = MaterialSymbols.Rounded.TravelExplore,
-                                contentDescription = homeText("Sumber", "Sources"),
-                            )
+                    if (!libraryMode) {
+                        IconButton(onClick = { pickerOpen = true }) {
+                            BadgedBox(
+                                badge = {
+                                    if (state.selectedCount < state.allSources.size) {
+                                        Badge { Text("${state.selectedCount}") }
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = MaterialSymbols.Rounded.TravelExplore,
+                                    contentDescription = homeText("Sumber", "Sources"),
+                                )
+                            }
                         }
                     }
                 },
@@ -1601,10 +2524,13 @@ fun HomeFeedContent() {
             )
         },
         floatingActionButton = {
-            if (!libraryMode) FloatingActionButton(onClick = { filterOpen = true }) {
+            val activeCount = if (libraryMode) state.libraryFilters.activeCount else filters.activeCount
+            FloatingActionButton(
+                onClick = { if (libraryMode) libraryFilterOpen = true else filterOpen = true },
+            ) {
                 BadgedBox(
                     badge = {
-                        if (filters.activeCount > 0) Badge { Text("${filters.activeCount}") }
+                        if (activeCount > 0) Badge { Text("$activeCount") }
                     },
                 ) {
                     Icon(imageVector = MaterialSymbols.Rounded.FilterList, contentDescription = "Filter")
@@ -1612,194 +2538,153 @@ fun HomeFeedContent() {
             }
         },
     ) { contentPadding ->
-        if (libraryMode) {
-            LibraryGrid(
-                items = state.library,
-                query = searchText.orEmpty(),
-                columns = columns.coerceIn(2, 4),
-                contentPadding = contentPadding,
-                onOpen = { navigator.push(MangaScreen(it)) },
-            )
-        } else LazyVerticalGrid(
-            state = gridState,
-            columns = GridCells.Fixed(columns.coerceIn(2, 4)),
-            contentPadding = PaddingValues(
-                start = 8.dp,
-                end = 8.dp,
-                top = contentPadding.calculateTopPadding() + 8.dp,
-                bottom = contentPadding.calculateBottomPadding() + 88.dp,
-            ),
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = contentPadding.calculateTopPadding()),
         ) {
-            if (state.loading || waiting > 0 || sortWaiting > 0) {
-                item(key = "loading", span = { GridItemSpan(maxLineSpan) }) {
-                    Column {
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
-                        if (waiting > 0) {
-                            Text(
-                                text = "Memeriksa genre dan asal komik... ($waiting lagi)",
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.padding(8.dp),
-                            )
-                        }
-                        if (sortWaiting > 0) {
-                            Text(
-                                text = "Mengurutkan dari update terbaru... ($sortWaiting lagi)",
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.padding(8.dp),
-                            )
-                        }
-                    }
-                }
-            }
-            if (!state.loading && waiting == 0 && shown.isEmpty()) {
-                item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
-                    Text(
-                        text = when {
-                            state.selectedCount == 0 -> "Belum ada sumber dipilih. Ketuk \"Sumber\" di kanan atas."
-                            state.query.isNotEmpty() -> "Tidak ada hasil untuk \"${state.query}\"."
-                            filters.activeCount > 0 -> "Tidak ada komik yang cocok dengan filter."
-                            else -> "Tidak ada komik yang berhasil dimuat."
-                        },
-                        modifier = Modifier.padding(16.dp),
+            ModeBar(
+                current = listType,
+                loading = state.loading && !libraryMode,
+                onChange = { prefs.homeListType.set(it) },
+            )
+            Box(modifier = Modifier.weight(1f)) {
+                if (libraryMode) {
+                    LibraryGrid(
+                        items = state.library,
+                        query = searchText.orEmpty(),
+                        sort = librarySort,
+                        filters = state.libraryFilters,
+                        columns = columns.coerceIn(2, 4),
+                        bottomPadding = contentPadding.calculateBottomPadding() + 96.dp,
+                        showFlag = showFlag,
+                        onOpen = { navigator.push(MangaScreen(it)) },
                     )
-                }
-            }
-            items(shown, key = { it.group.key }, contentType = { "comic" }) { view ->
-                val group = view.group
-                LaunchedEffect(group.key, group.entries.size, showChapter, showDetails) {
-                    if (showDetails) viewModel.ensureDetails(group.entries, withChapters = showChapter)
-                }
-                Column(
-                    modifier = Modifier
-                        .padding(4.dp)
-                        .clickable {
-                            if (group.entries.size == 1) {
-                                navigator.push(MangaScreen(group.entries.first().manga.id))
-                            } else {
-                                chosenGroup = group
+                } else {
+                    LazyVerticalGrid(
+                        state = gridState,
+                        columns = GridCells.Fixed(columns.coerceIn(2, 4)),
+                        contentPadding = PaddingValues(
+                            start = 12.dp,
+                            end = 12.dp,
+                            top = 4.dp,
+                            bottom = contentPadding.calculateBottomPadding() + 96.dp,
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        if (statusText != null) {
+                            item(key = "status", span = { GridItemSpan(maxLineSpan) }) {
+                                Text(
+                                    text = statusText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 2.dp),
+                                )
                             }
-                        },
-                ) {
-                    Box {
-                        HdCover(
-                            manga = group.cover,
-                            hd = hdCovers,
-                            modifier = Modifier.fillMaxWidth(),
-                            contentDescription = view.title,
-                        )
-                        if (group.entries.size > 1) {
-                            Text(
-                                text = "${group.entries.size} sumber",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(6.dp)
-                                    .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(4.dp))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
                         }
-                        // Penanda: sudah ada di pustaka
-                        if (markLibrary && group.entries.any { it.manga.favorite }) {
-                            Icon(
-                                imageVector = MaterialSymbols.Rounded.Bookmark,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(6.dp)
-                                    .size(22.dp)
-                                    .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(4.dp))
-                                    .padding(2.dp),
-                            )
+                        if (!state.loading && waiting == 0 && shown.isEmpty()) {
+                            item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
+                                Text(
+                                    text = when {
+                                        state.selectedCount == 0 -> "Belum ada sumber dipilih. Ketuk ikon sumber di kanan atas."
+                                        state.query.isNotEmpty() -> "Tidak ada hasil untuk \"${state.query}\"."
+                                        filters.activeCount > 0 -> "Tidak ada komik yang cocok dengan filter."
+                                        else -> "Tidak ada komik yang berhasil dimuat."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(16.dp),
+                                )
+                            }
                         }
-                        // Bahasa terjemahan
-                        if (showLang) {
-                            Text(
-                                text = view.langs.joinToString("/") { shortLang(it) },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White,
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .padding(6.dp)
-                                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
+                        items(
+                            rows,
+                            key = { row ->
+                                when (row) {
+                                    is FeedRow.Header -> "\u00A7h${row.bucket}"
+                                    is FeedRow.Card -> row.view.group.key
+                                }
+                            },
+                            span = { row ->
+                                if (row is FeedRow.Header) GridItemSpan(maxLineSpan) else GridItemSpan(1)
+                            },
+                            contentType = { row -> if (row is FeedRow.Header) "header" else "comic" },
+                        ) { row ->
+                            when (row) {
+                                is FeedRow.Header -> SectionHeader(row.bucket)
+                                is FeedRow.Card -> {
+                                    val view = row.view
+                                    val group = view.group
+                                    LaunchedEffect(group.key, group.entries.size, showChapter, showDetails) {
+                                        if (showDetails) viewModel.ensureDetails(group.entries, withChapters = showChapter)
+                                    }
+                                    // Cari info dan sampul di AniList dkk (kalau tidak ketemu, tetap data sumber)
+                                    LaunchedEffect(group.key, useExtInfo, useExtCover) {
+                                        if (useExtInfo || useExtCover) {
+                                            delay(350) // lewati kartu yang hanya lewat saat digulir cepat
+                                            viewModel.ensureExternal(group)
+                                        }
+                                    }
+                                    ComicCard(
+                                        view = view,
+                                        hdCovers = hdCovers,
+                                        showChapter = showChapter,
+                                        showGenres = showGenres,
+                                        showFlag = showFlag,
+                                        showLang = showLang,
+                                        markLibrary = markLibrary,
+                                        onClick = {
+                                            if (group.entries.size == 1) {
+                                                navigator.push(MangaScreen(group.entries.first().manga.id))
+                                            } else {
+                                                chosenGroup = group
+                                            }
+                                        },
+                                    )
+                                }
+                            }
                         }
-                        // Bendera asal komik (datar, tanpa latar)
-                        view.region?.takeIf { showFlag }?.let { region ->
-                            FlagBadge(
-                                region = region,
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(6.dp),
-                            )
+                        if (state.failed.isNotEmpty() && !state.loading) {
+                            item(key = "failed", span = { GridItemSpan(maxLineSpan) }) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "${state.failed.size} sumber gagal dimuat",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(start = 2.dp),
+                                    )
+                                    TextButton(onClick = viewModel::reload) { Text("Coba lagi") }
+                                }
+                            }
                         }
-                    }
-                    Text(
-                        text = view.title,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                    val subtitle = when {
-                        !showChapter -> ""
-                        view.chapter != null -> view.chapter
-                        view.chapterPending -> "Memuat..."
-                        else -> ""
-                    }
-                    if (subtitle.isNotEmpty()) {
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (showGenres && view.genres.isNotEmpty()) {
-                        Text(
-                            text = view.genres.take(3).joinToString(" · "),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-            if (state.failed.isNotEmpty() && !state.loading) {
-                item(key = "failed", span = { GridItemSpan(maxLineSpan) }) {
-                    Text(
-                        text = "${state.failed.size} sumber gagal dimuat",
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(8.dp),
-                    )
-                }
-            }
-            if (state.loading && shown.isNotEmpty()) {
-                item(key = "more_loading", span = { GridItemSpan(maxLineSpan) }) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                    }
-                }
-            }
-            // Otomatis sampai batas halaman; setelah itu pakai tombol supaya memori tetap ringan
-            if (!state.loading && state.hasNext.isNotEmpty() && state.page >= MAX_AUTO_PAGES) {
-                item(key = "more", span = { GridItemSpan(maxLineSpan) }) {
-                    Button(
-                        onClick = viewModel::loadMore,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(8.dp),
-                    ) {
-                        Text("Muat lebih banyak")
+                        if (state.loading && shown.isNotEmpty()) {
+                            item(key = "more_loading", span = { GridItemSpan(maxLineSpan) }) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                                }
+                            }
+                        }
+                        // Otomatis sampai batas halaman; setelah itu pakai tombol supaya memori tetap ringan
+                        if (!state.loading && state.hasNext.isNotEmpty() && state.page >= MAX_AUTO_PAGES) {
+                            item(key = "more", span = { GridItemSpan(maxLineSpan) }) {
+                                Button(
+                                    onClick = viewModel::loadMore,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(8.dp),
+                                ) {
+                                    Text("Muat lebih banyak")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1831,6 +2716,27 @@ fun HomeFeedContent() {
             onApply = {
                 filterOpen = false
                 viewModel.setFilters(it)
+            },
+        )
+    }
+
+    if (libraryFilterOpen) {
+        val genreCounts = remember(state.library) {
+            state.library
+                .flatMap { cleanGenres(it.manga.genre.orEmpty()) }
+                .groupingBy { it }
+                .eachCount()
+        }
+        LibraryFilterScreen(
+            sort = librarySort,
+            filters = state.libraryFilters,
+            categories = state.categories,
+            genreCounts = genreCounts,
+            onDismiss = { libraryFilterOpen = false },
+            onApply = { newSort, newFilters ->
+                libraryFilterOpen = false
+                viewModel.librarySort.set(newSort)
+                viewModel.setLibraryFilters(newFilters)
             },
         )
     }
