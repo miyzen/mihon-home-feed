@@ -5,6 +5,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Semua perubahan Beranda ada di satu berkas: home-feed.patch.
+      # Kode dikembalikan ke Mihon v0.21.3 asli dulu, lalu patch diterapkan, jadi tidak perlu menempel banyak berkas.
+      - name: Terapkan home-feed.patch di atas Mihon v0.21.3
+        run: |
+          cp home-feed.patch /tmp/home-feed.patch
+          git reset --hard feadad5e1e2bf638be6e2ca317d11657b09d4596
+          git apply --whitespace=nowarn /tmp/home-feed.patch
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -14,4 +25,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: mihon-apk
-          path: app/build/outputs/apk/**/*.apk
+          path: app/build/outputs/apk/**/*arm64-v8a*.apk
