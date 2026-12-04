@@ -4040,7 +4040,7 @@ index 4066f59..3617420 100644
                  <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
              </intent-filter>
 diff --git a/presentation-widget/src/main/java/tachiyomi/presentation/widget/BaseUpdatesGridGlanceWidget.kt b/presentation-widget/src/main/java/tachiyomi/presentation/widget/BaseUpdatesGridGlanceWidget.kt
-index ea527c2..6b1f9d3 100644
+index ea527c2..4c329cd 100644
 --- a/presentation-widget/src/main/java/tachiyomi/presentation/widget/BaseUpdatesGridGlanceWidget.kt
 +++ b/presentation-widget/src/main/java/tachiyomi/presentation/widget/BaseUpdatesGridGlanceWidget.kt
 @@ -34,7 +34,7 @@ import dev.zacsweers.metro.Inject
@@ -4052,23 +4052,27 @@ index ea527c2..6b1f9d3 100644
  import kotlinx.coroutines.withContext
  import kotlinx.datetime.DateTimeUnit
  import kotlinx.datetime.TimeZone
-@@ -94,12 +94,11 @@ abstract class BaseUpdatesGridGlanceWidget : GlanceAppWidget() {
+@@ -94,14 +94,13 @@ abstract class BaseUpdatesGridGlanceWidget : GlanceAppWidget() {
                  return@provideContent
              }
  
-+            // Widget menampilkan komik "Beranda Terbaru" (komik yang baru update), bukan pustaka
-             val flow = remember {
+-            val flow = remember {
 -                getUpdates
 -                    .subscribe(false, DateLimit)
 -                    .map { rawData ->
 -                        rawData.prepareData(context, rowCount, columnCount)
 -                    }
++            // Widget menampilkan komik "Beranda Terbaru" (komik yang baru update), bukan pustaka
++            val latestFlow = remember {
 +                flow {
 +                    emit(HomeLatestWidget.read(context).prepareData(context, rowCount, columnCount))
 +                }
              }
-             val data by flow.collectAsState(initial = null)
+-            val data by flow.collectAsState(initial = null)
++            val data by latestFlow.collectAsState(initial = null)
              UpdatesWidget(
+                 data = data,
+                 contentColor = foreground,
 @@ -113,7 +112,7 @@ abstract class BaseUpdatesGridGlanceWidget : GlanceAppWidget() {
      }
  
